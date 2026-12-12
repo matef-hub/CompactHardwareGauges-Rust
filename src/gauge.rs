@@ -26,8 +26,18 @@ pub struct GaugeSpec {
     pub high: f32,
 }
 
-pub const CPU: GaugeSpec = GaugeSpec { label: "CPU", accent: CPU_ACCENT, warning: 70.0, high: 85.0 };
-pub const GPU: GaugeSpec = GaugeSpec { label: "GPU", accent: GPU_ACCENT, warning: 75.0, high: 88.0 };
+pub const CPU: GaugeSpec = GaugeSpec {
+    label: "CPU",
+    accent: CPU_ACCENT,
+    warning: 70.0,
+    high: 85.0,
+};
+pub const GPU: GaugeSpec = GaugeSpec {
+    label: "GPU",
+    accent: GPU_ACCENT,
+    warning: 75.0,
+    high: 88.0,
+};
 
 fn polar(center: Pos2, radius: f32, deg: f32) -> Pos2 {
     let rad = deg.to_radians();
@@ -37,7 +47,13 @@ fn polar(center: Pos2, radius: f32, deg: f32) -> Pos2 {
 fn arc_points(center: Pos2, radius: f32, from_deg: f32, sweep_deg: f32) -> Vec<Pos2> {
     let steps = ((sweep_deg.abs() / 2.0) as usize).max(2);
     (0..=steps)
-        .map(|i| polar(center, radius, from_deg + sweep_deg * i as f32 / steps as f32))
+        .map(|i| {
+            polar(
+                center,
+                radius,
+                from_deg + sweep_deg * i as f32 / steps as f32,
+            )
+        })
         .collect()
 }
 
@@ -50,16 +66,30 @@ fn temp_color(spec: &GaugeSpec, temp: Option<f32>) -> Color32 {
 }
 
 /// Paint one gauge into `rect` (expected `GAUGE_SIZE` square).
-pub fn paint(painter: &Painter, rect: Rect, spec: &GaugeSpec, temp: Option<f32>, load: Option<f32>) {
+pub fn paint(
+    painter: &Painter,
+    rect: Rect,
+    spec: &GaugeSpec,
+    temp: Option<f32>,
+    load: Option<f32>,
+) {
     let center = rect.center();
     let s = rect.width() / GAUGE_SIZE; // scale factor vs. original pixels
 
     // Bezel + dial face (gradients of the original approximated with
     // layered circles; exact stops are in @Resources/Variables.inc).
     painter.circle_filled(center, 57.1 * s, Color32::from_rgb(28, 33, 39));
-    painter.circle_stroke(center, 57.1 * s, Stroke::new(0.8 * s, Color32::from_rgba_unmultiplied(146, 162, 172, 160)));
+    painter.circle_stroke(
+        center,
+        57.1 * s,
+        Stroke::new(0.8 * s, Color32::from_rgba_unmultiplied(146, 162, 172, 160)),
+    );
     painter.circle_filled(center, 53.2 * s, Color32::from_rgb(20, 25, 31));
-    painter.circle_stroke(center, 53.2 * s, Stroke::new(0.75 * s, Color32::from_rgba_unmultiplied(90, 105, 118, 120)));
+    painter.circle_stroke(
+        center,
+        53.2 * s,
+        Stroke::new(0.75 * s, Color32::from_rgba_unmultiplied(90, 105, 118, 120)),
+    );
 
     // Ticks: 17 over the dial sweep, every 4th is a main tick.
     for i in 0..=16 {
