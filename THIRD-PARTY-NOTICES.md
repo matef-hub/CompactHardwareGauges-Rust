@@ -17,10 +17,19 @@ downloads nothing while it runs.
 - Source: <https://github.com/namazso/PawnIO>
 - Release used: <https://github.com/namazso/PawnIO.Setup/releases/tag/2.2.0>
 - Website: <https://pawnio.eu/>
-- License: GPL-2.0 (<https://github.com/namazso/PawnIO/blob/master/COPYING>).
-  The signed build is redistributed unmodified, exactly as published
-  upstream. PawnIO is provided "as is", without warranty of any kind; use
-  at your own risk.
+- License: GPL-2.0. The complete license text is included in this
+  repository as [`licenses/GPL-2.0-PawnIO.txt`](licenses/GPL-2.0-PawnIO.txt)
+  and installed with the app as `{app}\licenses\GPL-2.0-PawnIO.txt`.
+- Source code for the bundled version: the upstream tag
+  <https://github.com/namazso/PawnIO/tree/2.2.0> (commit `5cdf4708`), which
+  is the source of the signed 2.2.0 build.
+- Written offer: the signed build is redistributed unmodified, exactly as
+  published upstream. If you want the complete corresponding source for
+  the bundled version and would rather not fetch it from upstream, open an
+  issue at <https://github.com/matef-hub/CompactHardwareGauges-Rust/issues>
+  and we will provide it.
+- PawnIO is provided "as is", without warranty of any kind; use at your own
+  risk.
 
 ## PawnIO.Modules — signed sensor modules
 
@@ -33,6 +42,8 @@ downloads nothing while it runs.
 - License: LGPL-2.1. The full text ships in the upstream release archive
   as `COPYING` and is installed with the app as
   `COPYING-PawnIO.Modules-LGPL-2.1.txt`.
+- Source code for the bundled version: the upstream tag
+  <https://github.com/namazso/PawnIO.Modules/tree/0.2.12> (commit `40a95f0c`).
 
 ## Why they are bundled
 
