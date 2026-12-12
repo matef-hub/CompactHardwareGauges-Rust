@@ -13,7 +13,11 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { x: None, y: None, always_on_top: true }
+        Self {
+            x: None,
+            y: None,
+            always_on_top: true,
+        }
     }
 }
 
@@ -26,10 +30,16 @@ fn config_path() -> Option<PathBuf> {
 
 pub fn load() -> Config {
     let mut cfg = Config::default();
-    let Some(path) = config_path() else { return cfg };
-    let Ok(text) = std::fs::read_to_string(path) else { return cfg };
+    let Some(path) = config_path() else {
+        return cfg;
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return cfg;
+    };
     for line in text.lines() {
-        let Some((k, v)) = line.split_once('=') else { continue };
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
         match (k.trim(), v.trim()) {
             ("x", v) => cfg.x = v.parse().ok(),
             ("y", v) => cfg.y = v.parse().ok(),
