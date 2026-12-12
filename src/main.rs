@@ -42,8 +42,20 @@ impl eframe::App for App {
                     Vec2::splat(gauge::GAUGE_SIZE),
                 );
                 let painter = ui.painter();
-                gauge::paint(painter, cpu_rect, &gauge::CPU, self.reading.cpu_temp, self.reading.cpu_load);
-                gauge::paint(painter, gpu_rect, &gauge::GPU, self.reading.gpu_temp, self.reading.gpu_load);
+                gauge::paint(
+                    painter,
+                    cpu_rect,
+                    &gauge::CPU,
+                    self.reading.cpu_temp,
+                    self.reading.cpu_load,
+                );
+                gauge::paint(
+                    painter,
+                    gpu_rect,
+                    &gauge::GPU,
+                    self.reading.gpu_temp,
+                    self.reading.gpu_load,
+                );
                 ui.interact(rect, ui.id().with("drag"), egui::Sense::click_and_drag())
             })
             .inner;
@@ -104,7 +116,16 @@ fn main() -> eframe::Result {
 
     eframe::run_native(
         "Compact Hardware Gauges",
-        eframe::NativeOptions { viewport, ..Default::default() },
-        Box::new(move |_cc| Ok(Box::new(App { rx, reading: Reading::default(), cfg }))),
+        eframe::NativeOptions {
+            viewport,
+            ..Default::default()
+        },
+        Box::new(move |_cc| {
+            Ok(Box::new(App {
+                rx,
+                reading: Reading::default(),
+                cfg,
+            }))
+        }),
     )
 }
