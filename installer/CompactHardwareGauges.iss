@@ -55,6 +55,7 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 Source: "..\target\release\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}\licenses"; DestName: "LICENSE-CompactHardwareGauges.txt"; Flags: ignoreversion
 Source: "..\THIRD-PARTY-NOTICES.md"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "..\licenses\GPL-2.0-PawnIO.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 ; PawnIO signed modules used for CPU temperature (vendored by CI, hash-checked).
 Source: "..\vendor\pawnio\*.bin"; DestDir: "{app}\pawnio"; Flags: ignoreversion; Tasks: cpudriver
 Source: "..\vendor\pawnio\COPYING"; DestDir: "{app}\licenses"; DestName: "COPYING-PawnIO.Modules-LGPL-2.1.txt"; Flags: ignoreversion; Tasks: cpudriver
