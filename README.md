@@ -28,14 +28,21 @@ Download `CompactHardwareGauges-Setup.exe` from Releases and run it.
 Approve the single Windows admin prompt — the installer also installs
 the signed [PawnIO](https://github.com/namazso/PawnIO.Setup) kernel
 driver silently, which is what allows reading CPU temperature (Windows
-does not expose CPU temperature to normal programs). Everything else is
-read directly from Windows / your GPU driver:
+does not expose CPU temperature to normal programs).
+
+Because that driver can only be opened by administrators, the
+"Start with Windows" option registers a scheduled task that launches
+the gauges elevated at logon — no UAC prompt each time you sign in.
+If you launch the app manually without admin rights it still works;
+only CPU temperature may show `N/A`. Everything else is read directly
+from Windows / your GPU driver:
 
 - CPU load — Win32 `GetSystemTimes`
 - GPU load — Windows performance counters (PDH GPU Engine)
 - GPU temperature — NVIDIA NVML from your graphics driver
   (AMD support planned)
 - CPU temperature — PawnIO driver bundled in the installer
+  (Intel package/core MSRs, AMD SMN Tctl)
 
 ## Build from source
 
@@ -49,10 +56,14 @@ runner — see `.github/workflows/release.yml` and `PLAN.md`.
 
 ## Status
 
-Early development. The UI, CPU load, GPU load, and NVIDIA GPU
-temperature are implemented; CPU temperature via PawnIO and AMD GPU
-support are in progress. See `PLAN.md` for the architecture and the
-honest verification status.
+Early development. The UI, CPU load, GPU load, NVIDIA GPU
+temperature, and CPU temperature via PawnIO are implemented, but the
+CPU-temperature path (and the elevated autostart task) has not yet
+been verified on real Windows hardware — that first test happens on
+the target machine after a CI build. AMD GPU temperature support is
+still planned. Unavailable readings always show `N/A`; values are
+never faked. See `PLAN.md` for the architecture and the honest
+verification status.
 
 ## License
 
