@@ -4,9 +4,9 @@
 //! `IA32_THERM_STATUS` / `MSR_TEMPERATURE_TARGET`, AMD SMN `Tctl`).
 //! Reading MSRs requires a kernel driver; there is no supported Win32 API.
 //! LibreHardwareMonitor solves this with the signed **PawnIO** driver, and
-//! we do the same: the installer bundles PawnIO and installs it silently
-//! (one admin prompt at install time), so the user experience stays
-//! "install and it just works".
+//! we do the same: the installer bundles the PawnIO driver installer and
+//! offers to install it (an all-users install does so by default), so the
+//! user experience stays "install and it just works".
 //!
 //! How it works here:
 //! 1. Detect the CPU vendor via CPUID (`GenuineIntel` / `AuthenticAMD`)
