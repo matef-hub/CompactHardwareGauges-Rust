@@ -1,4 +1,4 @@
-![Compact Hardware Gauges: CPU and GPU gauges side by side](docs/preview-gauges.png)
+![Compact Hardware Gauges: CPU and GPU gauges side by side](docs/preview-gauges.svg)
 
 # Compact Hardware Gauges
 
@@ -15,13 +15,14 @@ same dials, same colours, same geometry, one program instead of four.
 
 > **The image above is a preview, not a screenshot.** The gauges are painted by
 > `src/gauge.rs`, and the preview is generated from that same geometry and colour
-> code at 4x. No build has run on real Windows hardware yet, so there is no
+> code as vector SVG, so it stays sharp at any size. No build has run on real
+> Windows hardware yet, so there is no
 > screenshot to show. The readings in it (CPU 54 °C / 23 %, GPU 61 °C / 47 %) are
 > illustrative, not measured.
 
 ## What it looks like
 
-<img src="docs/preview-gauge-closeup.png" width="360" alt="Close-up of the CPU gauge">
+<img src="docs/preview-gauge-closeup.svg" width="360" alt="Close-up of the CPU gauge">
 
 One dial is 116 px across: the outer arc and needle show temperature on a
 20–100 °C scale, the arc along the bottom shows load, the label sits at the top,
@@ -29,8 +30,8 @@ the big number in the middle is temperature in °C, and `NN% LOAD` sits below th
 divider. The two gauges sit 8 px apart, so the whole window is 240 × 116 px.
 
 Again: **this is a rendered preview from the drawing code, not a screenshot of
-the app running.** Both images were produced by replaying `src/gauge.rs`'s
-geometry and colours in a drawing library, before the first Windows test.
+the app running.** Both images are SVG, drawn from `src/gauge.rs`'s geometry and
+colours, before the first Windows test.
 
 ## Why this exists
 
