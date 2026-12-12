@@ -36,10 +36,13 @@ upper-right of the primary display.
   same shape; needs an AMD Windows machine to verify.
 - **CPU temperature**: impossible from user mode (MSR/SMN access needs a
   kernel driver — this is a Windows platform fact, not a missing API).
-  Path: installer silently installs the signed **PawnIO** driver
-  (`PawnIO_setup.exe -install -silent`, official installer fetched from
-  `namazso/PawnIO.Setup` releases at build time) and ships the signed
-  `IntelMSR.bin` / `AMDFamily17.bin` modules into `{app}\pawnio`.
+  Path: the installer bundles the signed **PawnIO** driver installer
+  (`PawnIO_setup.exe`, fetched at build time from a pinned
+  `namazso/PawnIO.Setup` release and SHA256-verified in CI) and the signed
+  `IntelMSR.bin` / `AMDFamily17.bin` modules (same for `PawnIO.Modules`),
+  which go into `{app}\pawnio`. The driver is an installer checkbox
+  (ticked by default in an all-users install); without it, or in a per-user
+  install, CPU temperature is `N/A`.
   ✅ App-side module execution is now implemented in
   `src/sensors/cpu_temp.rs` from the documented PawnIO IOCTL protocol
   (device `\\?\GLOBALROOT\Device\PawnIO`, load-module IOCTL
@@ -67,13 +70,19 @@ upper-right of the primary display.
     starts the PawnIO service if it is demand-start and not running.
 - **Config**: window position + always-on-top in
   `%APPDATA%\CompactHardwareGauges\config.txt`.
-- **Installer**: Inno Setup (`installer/CompactHardwareGauges.iss`) —
-  app + PawnIO modules + silent driver install + optional autostart
-  via an elevated logon scheduled task (registered with PowerShell
-  `Register-ScheduledTask`, because `schtasks /create` defaults would
-  not start on battery and would kill the app after 72 hours; removed
-  on uninstall). One admin prompt at install time; driver or task
-  failure is non-fatal.
+- **Installer**: Inno Setup (`installer/CompactHardwareGauges.iss`) — one
+  offline `CompactHardwareGauges-Setup.exe`: app + PawnIO driver installer
+  + modules inside it, nothing downloaded while Setup runs. All-users
+  (administrator) install is the default; a per-user install is offered for
+  people who do not want admin rights, and then the driver is skipped.
+  The driver is a checkbox (ticked by default), run with
+  `PawnIO_setup.exe -install -silent`. Optional autostart is an elevated
+  logon scheduled task (registered with PowerShell `Register-ScheduledTask`,
+  because `schtasks /create` defaults would not start on battery and would
+  kill the app after 72 hours; removed on uninstall); in a per-user install
+  it falls back to an HKCU Run entry. Driver or task failure is non-fatal.
+  Third-party licenses ship as `THIRD-PARTY-NOTICES.md` and the modules'
+  `COPYING`.
 - **CI**: GitHub Actions `windows-latest` builds the release exe,
   fetches PawnIO, builds the installer, uploads artifacts; `v*` tags
   publish a GitHub Release. This is how we get a real Windows binary —
@@ -91,8 +100,8 @@ upper-right of the primary display.
 
 ## Repository
 
-- New repo: **`CompactHardwareGauges-Rust`**, **private** (original is
-  private). The original `CompactHardwareGauges` stays untouched.
+- New repo: **`CompactHardwareGauges-Rust`**, **public**. The original
+  `CompactHardwareGauges` stays untouched.
 
 ## Verification status
 
@@ -117,5 +126,8 @@ upper-right of the primary display.
    implemented — verify it against LibreHardwareMonitor, and check the
    elevated logon task starts the gauges after a reboot with no UAC
    prompt.
-3. Pin PawnIO version + SHA256 in CI; vendor module licenses.
+3. ~~Pin PawnIO version + SHA256 in CI; vendor module licenses.~~ Done:
+   PawnIO.Setup 2.2.0 and PawnIO.Modules 0.2.12 are pinned and
+   SHA256-verified in `.github/workflows/release.yml`, and the licenses are
+   in `THIRD-PARTY-NOTICES.md`.
 4. Polish: tray icon, scale setting, per-gauge show/hide, signed exe.
