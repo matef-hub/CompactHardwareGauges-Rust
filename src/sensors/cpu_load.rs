@@ -24,7 +24,11 @@ impl CpuLoad {
             ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64
         }
 
-        let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let (mut idle, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
         // SAFETY: plain out-params, all valid for the call.
         unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.ok()?;
         let now = (to_u64(idle), to_u64(kernel), to_u64(user));
