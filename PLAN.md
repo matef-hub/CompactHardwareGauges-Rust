@@ -39,20 +39,41 @@ upper-right of the primary display.
   Path: installer silently installs the signed **PawnIO** driver
   (`PawnIO_setup.exe -install -silent`, official installer fetched from
   `namazso/PawnIO.Setup` releases at build time) and ships the signed
-  `IntelMSR.bin` / `AMDFamily17.bin` modules. App-side module execution
-  is designed in `src/sensors/cpu_temp.rs` but **not yet implemented** —
-  it must be developed/tested on real Windows hardware; until then CPU
-  temperature honestly shows `N/A`. Readings are never faked.
-  - Open design point to verify on Windows: the PawnIO device is
-    admin-only by default. Options: (a) installer configures device
-    access for the user, (b) a tiny elevated helper service reads MSRs
-    and serves the gauge over a local pipe, (c) app runs elevated
-    (worst for autostart UX). Decide during Windows bring-up.
+  `IntelMSR.bin` / `AMDFamily17.bin` modules into `{app}\pawnio`.
+  ✅ App-side module execution is now implemented in
+  `src/sensors/cpu_temp.rs` from the documented PawnIO IOCTL protocol
+  (device `\\?\GLOBALROOT\Device\PawnIO`, load-module IOCTL
+  `0xA1B22084`, execute IOCTL `0xA1B22104` with a 32-byte function name
+  + u64 args): vendor detected via CPUID; Intel reads TjMax
+  (`MSR 0x1A2` bits 23:16, fallback 100 °C) minus the digital readout
+  from package therm status (`0x1B1`, valid bit 31; per-core `0x19C`
+  fallback) — a path valid since Nehalem, so it covers the Xeon W3680;
+  AMD reads SMN Tctl (`0x59800`, bits 31:21 × 0.125 °C, −49 °C when
+  range-select bit 19 is set; early Ryzen X/Threadripper Tctl reporting
+  offsets are deliberately not guessed). Any failure — driver missing,
+  not elevated, module absent, implausible value — yields `N/A` with
+  backoff retry. Readings are never faked.
+  ⚠️ **Implemented but not yet verified on real Windows hardware** —
+  the first real test is on Mohamed's machine after a CI build.
+  - Device access: the PawnIO device is admin-only. Decided model:
+    the installer's autostart option registers a **scheduled task**
+    (logon trigger, highest privileges, installing user) instead of an
+    HKCU Run entry — one admin prompt at install, no UAC at logon.
+    Launching manually without admin still works; CPU temperature may
+    show `N/A`. Known limitation: if different admin credentials were
+    entered at the install UAC prompt, the task is registered for that
+    admin account (`{username}`), and CPU temperature requires the
+    logon account to be an administrator. The app also best-effort
+    starts the PawnIO service if it is demand-start and not running.
 - **Config**: window position + always-on-top in
   `%APPDATA%\CompactHardwareGauges\config.txt`.
 - **Installer**: Inno Setup (`installer/CompactHardwareGauges.iss`) —
-  app + PawnIO modules + silent driver install + optional autostart.
-  One admin prompt at install time; driver failure is non-fatal.
+  app + PawnIO modules + silent driver install + optional autostart
+  via an elevated logon scheduled task (registered with PowerShell
+  `Register-ScheduledTask`, because `schtasks /create` defaults would
+  not start on battery and would kill the app after 72 hours; removed
+  on uninstall). One admin prompt at install time; driver or task
+  failure is non-fatal.
 - **CI**: GitHub Actions `windows-latest` builds the release exe,
   fetches PawnIO, builds the installer, uploads artifacts; `v*` tags
   publish a GitHub Release. This is how we get a real Windows binary —
@@ -81,17 +102,20 @@ upper-right of the primary display.
   inside `winit` for missing Linux GUI libs — irrelevant, target is
   Windows).
 - ❌ Not yet: actual Windows build (CI will do the first one), running
-  the exe, sensor values on real hardware, CPU-temp PawnIO execution,
-  AMD ADL, installer behaviour. **Do not claim the exe works until the
-  CI build + a test on Mohamed's Windows machine happen.**
+  the exe, sensor values on real hardware (including the now-
+  implemented PawnIO CPU-temperature path and the scheduled-task
+  autostart), AMD ADL, installer behaviour. **Do not claim the exe
+  works until the CI build + a test on Mohamed's Windows machine
+  happen.**
 
 ## Next steps
 
 1. Push to GitHub; watch the first Actions run; fix CI issues.
 2. Mohamed downloads the CI artifact installer, tests on his machine
    (Xeon W3680 + GTX 750 Ti): GPU temp/load + CPU load should be live;
-   CPU temp `N/A` until step 3.
-3. Implement PawnIO module execution (IntelMSR first — his CPU), decide
-   the device-access model, verify hottest-core reading vs. LHM.
-4. Pin PawnIO version + SHA256 in CI; vendor module licenses.
-5. Polish: tray icon, scale setting, per-gauge show/hide, signed exe.
+   CPU temp should now also be live if the PawnIO path works as
+   implemented — verify it against LibreHardwareMonitor, and check the
+   elevated logon task starts the gauges after a reboot with no UAC
+   prompt.
+3. Pin PawnIO version + SHA256 in CI; vendor module licenses.
+4. Polish: tray icon, scale setting, per-gauge show/hide, signed exe.
