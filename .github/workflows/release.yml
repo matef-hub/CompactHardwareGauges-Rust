@@ -1,0 +1,73 @@
+name: Build Windows release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable, MSVC)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release exe
+        run: cargo build --release --locked
+
+      # PawnIO: official signed driver installer + signed modules,
+      # fetched from the upstream releases at build time (not committed).
+      # TODO: pin exact versions + SHA256 once verified on a real machine.
+      - name: Fetch PawnIO driver installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force vendor/pawnio | Out-Null
+          $rel = Invoke-RestMethod https://api.github.com/repos/namazso/PawnIO.Setup/releases/latest
+          $asset = $rel.assets | Where-Object { $_.name -eq 'PawnIO_setup.exe' } | Select-Object -First 1
+          Invoke-WebRequest $asset.browser_download_url -OutFile vendor/pawnio/PawnIO_setup.exe
+          Get-FileHash vendor/pawnio/PawnIO_setup.exe -Algorithm SHA256
+
+      - name: Fetch PawnIO modules (IntelMSR / AMDFamily17)
+        shell: pwsh
+        run: |
+          $rel = Invoke-RestMethod https://api.github.com/repos/namazso/PawnIO.Modules/releases/latest
+          $asset = $rel.assets | Where-Object { $_.name -like '*.zip' } | Select-Object -First 1
+          Invoke-WebRequest $asset.browser_download_url -OutFile vendor/pawnio/modules.zip
+          Expand-Archive vendor/pawnio/modules.zip -DestinationPath vendor/pawnio/modules -Force
+          Get-ChildItem vendor/pawnio/modules -Recurse -Include IntelMSR.bin, AMDFamily17.bin |
+            Copy-Item -Destination vendor/pawnio/
+          Get-ChildItem vendor/pawnio
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\CompactHardwareGauges.iss
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: CompactHardwareGauges-windows
+          path: |
+            dist/CompactHardwareGauges-Setup.exe
+            target/release/CompactHardwareGauges.exe
+
+      - name: Publish release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/CompactHardwareGauges-Setup.exe
+            target/release/CompactHardwareGauges.exe
