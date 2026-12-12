@@ -92,7 +92,12 @@ impl Nvml {
                     b"nvmlDeviceGetUtilizationRates\0",
                 )
                 .ok()?;
-            Some(Self { _lib: lib, device, get_temperature, get_utilization })
+            Some(Self {
+                _lib: lib,
+                device,
+                get_temperature,
+                get_utilization,
+            })
         }
     }
 
@@ -141,7 +146,11 @@ impl PdhGpuLoad {
         if rc != 0 {
             return None;
         }
-        Some(Self { query, counter, primed: false })
+        Some(Self {
+            query,
+            counter,
+            primed: false,
+        })
     }
 
     fn read(&mut self) -> Option<f32> {
