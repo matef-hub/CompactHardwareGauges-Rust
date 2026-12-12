@@ -1,0 +1,34 @@
+[package]
+name = "compact-hardware-gauges"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone Rust CPU/GPU temperature + load desktop gauges (successor to the Rainmeter skins)"
+license = "MIT"
+
+[[bin]]
+name = "CompactHardwareGauges"
+path = "src/main.rs"
+
+[dependencies]
+# UI: single-exe immediate-mode GUI with custom painting. Chosen over raw
+# windows/Direct2D because the gauge rendering is simple 2D and eframe gives
+# a borderless, transparent, always-on-top, draggable window out of the box.
+eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts"] }
+# Dynamic loading of driver-provided libraries (NVML / ADL) so the exe has
+# no link-time dependency on NVIDIA/AMD software being installed.
+libloading = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_System_Performance",
+    "Win32_Storage_FileSystem",
+    "Win32_Security",
+] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
