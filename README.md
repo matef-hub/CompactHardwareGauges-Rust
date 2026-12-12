@@ -24,18 +24,28 @@ right-click for options (always-on-top, exit). Position is remembered.
 
 ## Install
 
-Download `CompactHardwareGauges-Setup.exe` from Releases and run it.
-Approve the single Windows admin prompt — the installer also installs
-the signed [PawnIO](https://github.com/namazso/PawnIO.Setup) kernel
-driver silently, which is what allows reading CPU temperature (Windows
-does not expose CPU temperature to normal programs).
+Download `CompactHardwareGauges-Setup.exe` from Releases and run it. It is
+one file and needs no internet connection: the app and the driver used for
+CPU temperature are both inside it.
 
-Because that driver can only be opened by administrators, the
-"Start with Windows" option registers a scheduled task that launches
-the gauges elevated at logon — no UAC prompt each time you sign in.
-If you launch the app manually without admin rights it still works;
-only CPU temperature may show `N/A`. Everything else is read directly
-from Windows / your GPU driver:
+Setup offers two install modes:
+
+- **All users (administrator)** — the default, one Windows prompt. The
+  "Install the PawnIO sensor driver" checkbox (ticked) installs the signed
+  [PawnIO](https://github.com/namazso/PawnIO.Setup) kernel driver, which is
+  what allows reading CPU temperature (Windows does not expose CPU
+  temperature to normal programs).
+- **Only for me (no administrator rights)** — the app installs under your
+  own profile and the driver is skipped. Everything works except CPU
+  temperature, which shows `N/A`.
+
+Because the driver can only be opened by administrators, in an all-users
+install the "Start with Windows" option registers a scheduled task that
+launches the gauges elevated at logon — no UAC prompt each time you sign
+in. In a per-user install it uses a plain Run entry instead. If you launch
+the app manually without admin rights it still works; only CPU temperature
+may show `N/A`. Everything else is read directly from Windows / your GPU
+driver:
 
 - CPU load — Win32 `GetSystemTimes`
 - GPU load — Windows performance counters (PDH GPU Engine)
@@ -67,5 +77,7 @@ verification status.
 
 ## License
 
-MIT. PawnIO is a separate project by namazso, bundled under its own
-license terms.
+MIT — see [LICENSE](LICENSE). The installer bundles third-party components:
+the PawnIO driver (GPL-2.0) and its modules (LGPL-2.1). Their licenses and
+links are in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), and the texts
+are installed with the app under `licenses`.

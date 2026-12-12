@@ -1,16 +1,22 @@
 ; Inno Setup script — one installer, everything included.
-; Bundles the app exe + the official PawnIO driver installer (downloaded
-; at build time by CI from namazso/PawnIO.Setup releases and checksum-
-; verified there). PawnIO is installed silently during setup so CPU
-; temperature works with no extra steps for the user.
+; Bundles the app exe, the official PawnIO driver installer and the signed
+; PawnIO modules, all fetched by CI at build time from pinned releases and
+; verified by SHA256 (see .github/workflows/release.yml). Nothing is
+; downloaded while the user runs Setup: the installer is a single offline
+; CompactHardwareGauges-Setup.exe.
 ;
-; Autostart: the PawnIO device is accessible to administrators only, so
-; a plain HKCU Run entry would start the app non-elevated and CPU
-; temperature would show N/A. Instead, the "autostart" task registers a
-; Windows scheduled task (logon trigger, highest privileges, running as
-; the installing user): one admin prompt at install time, no UAC prompt
-; at logon. Launching the app manually without admin rights still
-; works; only CPU temperature may show N/A then.
+; CPU temperature needs a kernel driver (PawnIO). It is offered as a task,
+; ticked by default in an all-users (administrator) install. Unticked, or in
+; a per-user install, the app still works and the CPU gauge shows N/A.
+;
+; Autostart: the PawnIO device is accessible to administrators only, so in
+; an all-users install a plain HKCU Run entry would start the app
+; non-elevated and CPU temperature would show N/A. There the "autostart"
+; task registers a Windows scheduled task (logon trigger, highest
+; privileges, running as the installing user): one admin prompt at install
+; time, no UAC prompt at logon. In a per-user install (no administrator
+; rights) it falls back to an HKCU Run entry, and CPU temperature is N/A
+; until the driver is installed separately.
 
 #define AppName "Compact Hardware Gauges"
 #define AppVersion "0.1.0"
@@ -30,23 +36,32 @@ OutputBaseFilename=CompactHardwareGauges-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
-; Driver installation needs admin; one UAC prompt for the whole setup.
+; Administrator mode is the default (it is what makes CPU temperature
+; work). The user may still choose a per-user install with no admin rights
+; from the install-mode dialog, or with /CURRENTUSER.
 PrivilegesRequired=admin
+PrivilegesRequiredOverridesAllowed=commandline dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
 UninstallDisplayIcon={app}\{#AppExe}
 
 [Tasks]
-Name: "autostart"; Description: "Start with Windows (runs elevated so CPU temperature can be read)"; GroupDescription: "Options:"
+Name: "cpudriver"; Description: "Install the PawnIO sensor driver (reads CPU temperature; without it the CPU gauge shows N/A)"; GroupDescription: "CPU temperature:"; Check: IsAdminInstallMode
+Name: "autostart"; Description: "Start with Windows"; GroupDescription: "Options:"
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Options:"; Flags: unchecked
 
 [Files]
 Source: "..\target\release\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
-; PawnIO signed modules used for CPU temperature (vendored by CI).
-Source: "..\vendor\pawnio\*.bin"; DestDir: "{app}\pawnio"; Flags: ignoreversion skipifsourcedoesntexist
-; Official PawnIO driver installer, extracted to temp and run silently.
-Source: "..\vendor\pawnio\PawnIO_setup.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
+Source: "..\LICENSE"; DestDir: "{app}\licenses"; DestName: "LICENSE-CompactHardwareGauges.txt"; Flags: ignoreversion
+Source: "..\THIRD-PARTY-NOTICES.md"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "..\licenses\GPL-2.0-PawnIO.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
+; PawnIO signed modules used for CPU temperature (vendored by CI, hash-checked).
+Source: "..\vendor\pawnio\*.bin"; DestDir: "{app}\pawnio"; Flags: ignoreversion; Tasks: cpudriver
+Source: "..\vendor\pawnio\COPYING"; DestDir: "{app}\licenses"; DestName: "COPYING-PawnIO.Modules-LGPL-2.1.txt"; Flags: ignoreversion; Tasks: cpudriver
+; Official PawnIO driver installer (already inside this Setup.exe — no
+; download at install time), extracted to temp and run silently.
+Source: "..\vendor\pawnio\PawnIO_setup.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall; Tasks: cpudriver
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"
@@ -56,15 +71,15 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopico
 ; Install the PawnIO kernel driver silently (CPU temperature). Failure is
 ; non-fatal: the app still runs and shows N/A for CPU temperature.
 Filename: "{tmp}\PawnIO_setup.exe"; Parameters: "-install -silent"; \
-  StatusMsg: "Installing hardware sensor driver (PawnIO)..."; \
-  Flags: runhidden waituntilterminated
+  StatusMsg: "Installing the CPU temperature driver (PawnIO)..."; \
+  Flags: runhidden waituntilterminated; Tasks: cpudriver
 Filename: "{app}\{#AppExe}"; Description: "Launch {#AppName}"; \
   Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
 ; Leave the shared PawnIO driver installed (other tools may use it);
 ; it can be removed separately via its own uninstaller.
-; The autostart scheduled task is removed in CurUninstallStepChanged.
+; The autostart task/entry is removed in CurUninstallStepChanged.
 
 [Code]
 // Escape a string for use inside a PowerShell single-quoted literal.
@@ -75,7 +90,8 @@ begin
   Result := '''' + Result + '''';
 end;
 
-// Register the elevated logon task for the installing user.
+// Register the elevated logon task for the installing user (all-users
+// install only).
 //
 // PowerShell's Register-ScheduledTask is used instead of
 // "schtasks /create" because schtasks has no switches for two settings
@@ -117,33 +133,51 @@ begin
       IntToStr(ResultCode));
 end;
 
-procedure DeleteAutostartTask;
+// Per-user install: no administrator rights, so no scheduled task. A
+// plain HKCU Run entry starts the gauges at logon without any prompt;
+// CPU temperature stays N/A (the PawnIO device is admin-only).
+procedure CreateAutostartRunEntry;
+var
+  ExePath: String;
+begin
+  ExePath := ExpandConstant('{app}\{#AppExe}');
+  RegWriteStringValue(HKEY_CURRENT_USER,
+    'Software\Microsoft\Windows\CurrentVersion\Run', 'CompactHardwareGauges',
+    '"' + ExePath + '"');
+end;
+
+procedure DeleteAutostart;
 var
   ResultCode: Integer;
 begin
-  // Best effort: the task may not exist (autostart was never enabled).
+  // Best effort: the task and the Run entry may not exist.
   Exec('schtasks.exe', '/delete /tn "{#AutostartTaskName}" /f',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  RegDeleteValue(HKEY_CURRENT_USER,
+    'Software\Microsoft\Windows\CurrentVersion\Run', 'CompactHardwareGauges');
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
-    // Clear any task from a previous install (and the legacy HKCU Run
-    // entry from before the scheduled-task autostart), then register
-    // fresh if the user kept the autostart option checked. Failure is
+    // Clear anything left by a previous install (including the legacy
+    // HKCU Run entry from before the scheduled-task autostart), then set
+    // up fresh if the user kept the autostart option checked. Failure is
     // non-fatal: the app still runs when launched manually.
-    DeleteAutostartTask;
-    RegDeleteValue(HKEY_CURRENT_USER,
-      'Software\Microsoft\Windows\CurrentVersion\Run', 'CompactHardwareGauges');
+    DeleteAutostart;
     if WizardIsTaskSelected('autostart') then
-      CreateAutostartTask;
+    begin
+      if IsAdminInstallMode then
+        CreateAutostartTask
+      else
+        CreateAutostartRunEntry;
+    end;
   end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
-    DeleteAutostartTask;
+    DeleteAutostart;
 end;

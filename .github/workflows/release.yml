@@ -4,10 +4,27 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: write
+
+env:
+  # Upstream PawnIO releases are pinned: the tag is fixed and every
+  # downloaded artifact is checked against a SHA256 before it is used.
+  # A mismatch fails the build, so a changed or tampered upstream asset
+  # can never end up inside the installer. To bump a version, change the
+  # tag and the hashes together.
+  PAWNIO_SETUP_VERSION: "2.2.0"
+  PAWNIO_SETUP_URL: "https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe"
+  PAWNIO_SETUP_SHA256: "1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032"
+  PAWNIO_MODULES_VERSION: "0.2.12"
+  PAWNIO_MODULES_URL: "https://github.com/namazso/PawnIO.Modules/releases/download/0.2.12/release_0_2_12.zip"
+  PAWNIO_MODULES_ZIP_SHA256: "09698897ce19b92f1043a2e322cfcf0b1fe823e0b576971b178a65244fb0af9d"
+  PAWNIO_MODULE_INTELMSR_SHA256: "30a5a302283de1e080dfee99e686eca91d7e53e911095cb91a320fb961f1ce12"
+  PAWNIO_MODULE_AMDFAMILY17_SHA256: "dae74615761b78bdf064dfb3e136252ddcc6fc727d88f14738d0e5800d427a91"
 
 jobs:
   build:
@@ -24,27 +41,50 @@ jobs:
       - name: Build release exe
         run: cargo build --release --locked
 
-      # PawnIO: official signed driver installer + signed modules,
-      # fetched from the upstream releases at build time (not committed).
-      # TODO: pin exact versions + SHA256 once verified on a real machine.
-      - name: Fetch PawnIO driver installer
+      # PawnIO: the official signed driver installer, fetched from the
+      # pinned upstream release and hash-verified. It is baked into our
+      # installer here, so Setup never downloads anything at install time.
+      - name: Fetch PawnIO driver installer (pinned + verified)
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force vendor/pawnio | Out-Null
-          $rel = Invoke-RestMethod https://api.github.com/repos/namazso/PawnIO.Setup/releases/latest
-          $asset = $rel.assets | Where-Object { $_.name -eq 'PawnIO_setup.exe' } | Select-Object -First 1
-          Invoke-WebRequest $asset.browser_download_url -OutFile vendor/pawnio/PawnIO_setup.exe
-          Get-FileHash vendor/pawnio/PawnIO_setup.exe -Algorithm SHA256
+          $file = 'vendor/pawnio/PawnIO_setup.exe'
+          Invoke-WebRequest -Uri $env:PAWNIO_SETUP_URL -OutFile $file
+          $actual = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $env:PAWNIO_SETUP_SHA256) {
+            throw "PawnIO_setup.exe SHA256 mismatch (expected $env:PAWNIO_SETUP_SHA256, got $actual)"
+          }
+          Write-Host "PawnIO_setup.exe $env:PAWNIO_SETUP_VERSION verified: $actual"
 
-      - name: Fetch PawnIO modules (IntelMSR / AMDFamily17)
+      - name: Fetch PawnIO modules (pinned + verified)
         shell: pwsh
         run: |
-          $rel = Invoke-RestMethod https://api.github.com/repos/namazso/PawnIO.Modules/releases/latest
-          $asset = $rel.assets | Where-Object { $_.name -like '*.zip' } | Select-Object -First 1
-          Invoke-WebRequest $asset.browser_download_url -OutFile vendor/pawnio/modules.zip
-          Expand-Archive vendor/pawnio/modules.zip -DestinationPath vendor/pawnio/modules -Force
-          Get-ChildItem vendor/pawnio/modules -Recurse -Include IntelMSR.bin, AMDFamily17.bin |
-            Copy-Item -Destination vendor/pawnio/
+          $ErrorActionPreference = 'Stop'
+          $zip = 'vendor/pawnio/modules.zip'
+          Invoke-WebRequest -Uri $env:PAWNIO_MODULES_URL -OutFile $zip
+          $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $env:PAWNIO_MODULES_ZIP_SHA256) {
+            throw "PawnIO modules archive SHA256 mismatch (expected $env:PAWNIO_MODULES_ZIP_SHA256, got $actual)"
+          }
+          Write-Host "PawnIO modules $env:PAWNIO_MODULES_VERSION archive verified: $actual"
+          Expand-Archive $zip -DestinationPath vendor/pawnio/modules -Force
+          $expected = [ordered]@{
+            'IntelMSR.bin'    = $env:PAWNIO_MODULE_INTELMSR_SHA256
+            'AMDFamily17.bin' = $env:PAWNIO_MODULE_AMDFAMILY17_SHA256
+          }
+          foreach ($name in $expected.Keys) {
+            $path = Join-Path 'vendor/pawnio/modules' $name
+            if (-not (Test-Path $path)) { throw "PawnIO modules archive has no $name" }
+            $hash = (Get-FileHash $path -Algorithm SHA256).Hash.ToLower()
+            if ($hash -ne $expected[$name]) {
+              throw "$name SHA256 mismatch (expected $($expected[$name]), got $hash)"
+            }
+            Write-Host "$name verified: $hash"
+            Copy-Item $path -Destination 'vendor/pawnio/' -Force
+          }
+          # LGPL-2.1 text shipped with the modules; the installer puts it in {app}\licenses.
+          Copy-Item 'vendor/pawnio/modules/COPYING' -Destination 'vendor/pawnio/COPYING' -Force
           Get-ChildItem vendor/pawnio
 
       - name: Install Inno Setup
@@ -53,8 +93,23 @@ jobs:
       - name: Build installer
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force dist | Out-Null
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\CompactHardwareGauges.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE" }
+
+      - name: Check the installer is one self-contained exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($f in 'vendor/pawnio/PawnIO_setup.exe', 'vendor/pawnio/IntelMSR.bin',
+                         'vendor/pawnio/AMDFamily17.bin', 'vendor/pawnio/COPYING') {
+            if (-not (Test-Path $f)) { throw "$f is missing - the installer would ship without the driver" }
+          }
+          $setup = 'dist/CompactHardwareGauges-Setup.exe'
+          if (-not (Test-Path $setup)) { throw "$setup was not produced" }
+          Write-Host ("installer: {0} bytes, SHA256 {1}" -f (Get-Item $setup).Length,
+            (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower())
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
