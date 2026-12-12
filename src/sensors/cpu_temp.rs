@@ -1,51 +1,55 @@
 //! CPU temperature — the one reading Windows cannot give user-mode code.
 //!
 //! Core/package temperature lives in model-specific registers (Intel
-//! `IA32_THERM_STATUS` / `MSR_TEMPERATURE_TARGET`, AMD SMN `Tctl/Tdie`).
+//! `IA32_THERM_STATUS` / `MSR_TEMPERATURE_TARGET`, AMD SMN `Tctl`).
 //! Reading MSRs requires a kernel driver; there is no supported Win32 API.
 //! LibreHardwareMonitor solves this with the signed **PawnIO** driver, and
 //! we do the same: the installer bundles PawnIO and installs it silently
 //! (one admin prompt at install time), so the user experience stays
-//! "install and it just works". If the driver is missing or the CPU is
-//! unsupported, this returns `None` and the gauge shows `N/A`.
+//! "install and it just works".
 //!
-//! Integration plan (needs a Windows machine to develop/test against):
-//! 1. Open the PawnIO device (`\\.\PawnIO`) with `CreateFileW`.
-//! 2. Load the signed PawnIO module for the vendor (IntelMSR / AMD SMN
-//!    modules published by the PawnIO project, vendored into the installer
-//!    with their license) via `DeviceIoControl`.
-//! 3. Execute the module function that reads the thermal MSR / SMN register
-//!    and convert to °C (Intel: `TjMax - digital readout`; AMD: Tctl with
-//!    the known per-model offsets).
-//! 4. Report the hottest core, matching the original skin.
+//! How it works here:
+//! 1. Detect the CPU vendor via CPUID (`GenuineIntel` / `AuthenticAMD`)
+//!    and pick the matching signed PawnIO module (`IntelMSR.bin` /
+//!    `AMDFamily17.bin`, shipped by the installer into `pawnio\` next to
+//!    the exe).
+//! 2. Open the PawnIO device (`\\?\GLOBALROOT\Device\PawnIO`) and load
+//!    the module into that handle (one module per handle). The device is
+//!    accessible to SYSTEM/administrators only, so the installer starts
+//!    the app at logon via an elevated scheduled task; a manually
+//!    launched non-admin instance simply gets `None` here and the gauge
+//!    shows `N/A` — never a faked number.
+//! 3. Execute the module's `ioctl_read_msr` / `ioctl_read_smn` function
+//!    and convert to °C (Intel: `TjMax - digital readout`; AMD: SMN
+//!    `Tctl` field with the range-select offset).
 //!
-//! Until that lands and is verified on real hardware this deliberately
-//! returns `None` rather than inventing a number.
+//! Any failure (driver missing, not elevated, module file absent,
+//! unsupported CPU, implausible value) yields `None`. A failed open/load
+//! is retried with backoff, so installing the driver or relaunching
+//! elevated recovers without restarting the app.
+//!
+//! Status: implemented from the documented PawnIO IOCTL protocol (as
+//! used by LibreHardwareMonitor and other open-source clients) but not
+//! yet verified on real Windows hardware — first real test is on the
+//! target machine after a CI build.
 
 pub struct CpuTemp {
-    /// Whether the PawnIO device was present at startup (diagnostics /
-    /// future first-run hint). Probed once; re-probed if a read fails.
     #[cfg(windows)]
-    driver_present: bool,
+    inner: win::PawnIo,
 }
 
 impl CpuTemp {
     pub fn new() -> Self {
         Self {
             #[cfg(windows)]
-            driver_present: probe_pawnio(),
+            inner: win::PawnIo::new(),
         }
     }
 
     pub fn read(&mut self) -> Option<f32> {
         #[cfg(windows)]
         {
-            if !self.driver_present {
-                self.driver_present = probe_pawnio();
-            }
-            // TODO(windows): PawnIO module execution as described above.
-            let _ = self.driver_present;
-            None
+            self.inner.read()
         }
         #[cfg(not(windows))]
         {
@@ -54,33 +58,338 @@ impl CpuTemp {
     }
 }
 
-/// Check the PawnIO driver device exists without keeping it open.
 #[cfg(windows)]
-fn probe_pawnio() -> bool {
+mod win {
+    use std::ffi::c_void;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
-
-    let path: Vec<u16> = "\\\\.\\PawnIO\0".encode_utf16().collect();
-    // SAFETY: path is a valid NUL-terminated wide string; handle closed below.
-    let handle = unsafe {
-        CreateFileW(
-            PCWSTR(path.as_ptr()),
-            0, // query only, no read/write access requested
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            None,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            None,
-        )
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, StartServiceW, SC_MANAGER_CONNECT,
+        SERVICE_START,
     };
-    match handle {
-        Ok(h) => {
-            let _ = unsafe { CloseHandle(h) };
-            true
+    use windows::Win32::System::IO::DeviceIoControl;
+
+    /// PawnIO device path. The driver restricts access to
+    /// SYSTEM/administrators; a non-elevated open fails with
+    /// access-denied and we report `N/A`.
+    const DEVICE_PATH: &str = r"\\?\GLOBALROOT\Device\PawnIO";
+
+    // PawnIO IOCTLs: CTL_CODE(41394, function, METHOD_BUFFERED,
+    // FILE_ANY_ACCESS) = (41394 << 16) | (function << 2).
+    /// Load a signed module (.bin bytes) into this handle.
+    const IOCTL_LOAD_MODULE: u32 = (41394 << 16) | (0x821 << 2);
+    /// Execute a module function: input is a 32-byte NUL-padded ASCII
+    /// function name followed by little-endian u64 arguments; output is
+    /// little-endian u64 results.
+    const IOCTL_EXECUTE: u32 = (41394 << 16) | (0x841 << 2);
+
+    // Intel MSRs (present since Nehalem, so fine on e.g. Xeon W3680).
+    const MSR_TEMPERATURE_TARGET: u64 = 0x1A2; // TjMax in bits 23:16
+    const MSR_PACKAGE_THERM_STATUS: u64 = 0x1B1; // readout 22:16, valid bit 31
+    const MSR_THERM_STATUS: u64 = 0x19C; // per-core fallback, same layout
+
+    /// AMD SMN `THM_TCON_CUR_TMP` (Tctl), family 17h and later.
+    const SMN_TCTL: u64 = 0x0005_9800;
+
+    const RETRY_MIN: Duration = Duration::from_secs(5);
+    const RETRY_MAX: Duration = Duration::from_secs(300);
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Vendor {
+        Intel,
+        Amd,
+        Unknown,
+    }
+
+    impl Vendor {
+        fn detect() -> Self {
+            // CPUID leaf 0: vendor string in EBX, EDX, ECX (in that order).
+            let r = std::arch::x86_64::__cpuid(0);
+            let mut name = [0u8; 12];
+            name[0..4].copy_from_slice(&r.ebx.to_le_bytes());
+            name[4..8].copy_from_slice(&r.edx.to_le_bytes());
+            name[8..12].copy_from_slice(&r.ecx.to_le_bytes());
+            match &name {
+                b"GenuineIntel" => Vendor::Intel,
+                b"AuthenticAMD" => Vendor::Amd,
+                _ => Vendor::Unknown,
+            }
         }
-        Err(_) => false,
+
+        fn module_file(self) -> Option<&'static str> {
+            match self {
+                Vendor::Intel => Some("IntelMSR.bin"),
+                Vendor::Amd => Some("AMDFamily17.bin"),
+                Vendor::Unknown => None,
+            }
+        }
+    }
+
+    pub struct PawnIo {
+        vendor: Vendor,
+        /// Open device handle with the vendor module loaded, stored as a
+        /// raw value so the struct stays `Send` for the polling thread.
+        handle: Option<isize>,
+        /// Cached Intel TjMax (°C); read once per successful connection.
+        tjmax: Option<f32>,
+        next_retry: Instant,
+        backoff: Duration,
+    }
+
+    impl PawnIo {
+        pub fn new() -> Self {
+            Self {
+                vendor: Vendor::detect(),
+                handle: None,
+                tjmax: None,
+                next_retry: Instant::now(),
+                backoff: RETRY_MIN,
+            }
+        }
+
+        pub fn read(&mut self) -> Option<f32> {
+            if self.handle.is_none() {
+                if Instant::now() < self.next_retry {
+                    return None;
+                }
+                match self.open_and_load() {
+                    Some(handle) => {
+                        self.handle = Some(handle);
+                        self.tjmax = None;
+                        self.backoff = RETRY_MIN;
+                    }
+                    None => {
+                        self.schedule_retry();
+                        return None;
+                    }
+                }
+            }
+            match self.read_temperature() {
+                Ok(temp) => temp,
+                Err(()) => {
+                    // Transport-level failure (driver stopped, handle
+                    // invalidated, ...): drop the handle and reconnect
+                    // after a backoff instead of hammering every poll.
+                    self.close();
+                    self.schedule_retry();
+                    None
+                }
+            }
+        }
+
+        fn schedule_retry(&mut self) {
+            self.next_retry = Instant::now() + self.backoff;
+            self.backoff = (self.backoff * 2).min(RETRY_MAX);
+        }
+
+        fn close(&mut self) {
+            if let Some(raw) = self.handle.take() {
+                // SAFETY: raw came from a successful CreateFileW and is
+                // closed exactly once (take() clears it first).
+                let _ = unsafe { CloseHandle(HANDLE(raw as *mut c_void)) };
+            }
+            self.tjmax = None;
+        }
+
+        /// Open the device and load the vendor module into the handle.
+        /// Returns the raw handle value on success.
+        fn open_and_load(&self) -> Option<isize> {
+            let module_path = find_module(self.vendor.module_file()?)?;
+            let module = std::fs::read(module_path).ok()?;
+            if module.is_empty() {
+                return None;
+            }
+            let handle = open_device().or_else(|| {
+                // The driver service may be installed but not started
+                // (demand-start). Best-effort start, then retry once.
+                // Needs admin rights, which we have exactly when the
+                // device open would succeed anyway.
+                start_pawnio_service();
+                open_device()
+            })?;
+            // SAFETY: handle is a live device handle; module bytes are a
+            // valid input buffer for the duration of the call.
+            let loaded = unsafe {
+                DeviceIoControl(
+                    handle,
+                    IOCTL_LOAD_MODULE,
+                    Some(module.as_ptr() as *const c_void),
+                    module.len() as u32,
+                    None,
+                    0,
+                    None,
+                    None,
+                )
+            };
+            if loaded.is_err() {
+                // SAFETY: closing the handle we just opened.
+                let _ = unsafe { CloseHandle(handle) };
+                return None;
+            }
+            Some(handle.0 as isize)
+        }
+
+        /// Execute a module function with u64 arguments, returning the
+        /// first u64 result. `Err(())` = the IOCTL itself failed.
+        fn execute(&self, function: &str, args: &[u64]) -> Result<u64, ()> {
+            let raw = self.handle.ok_or(())?;
+            let mut input = vec![0u8; 32 + 8 * args.len()];
+            let name = function.as_bytes();
+            input[..name.len().min(31)].copy_from_slice(&name[..name.len().min(31)]);
+            for (i, arg) in args.iter().enumerate() {
+                input[32 + 8 * i..40 + 8 * i].copy_from_slice(&arg.to_le_bytes());
+            }
+            let mut output = [0u8; 8];
+            let mut returned: u32 = 0;
+            // SAFETY: handle is our loaded PawnIO handle; input/output
+            // buffers are valid for the duration of the call.
+            unsafe {
+                DeviceIoControl(
+                    HANDLE(raw as *mut c_void),
+                    IOCTL_EXECUTE,
+                    Some(input.as_ptr() as *const c_void),
+                    input.len() as u32,
+                    Some(output.as_mut_ptr() as *mut c_void),
+                    output.len() as u32,
+                    Some(&mut returned),
+                    None,
+                )
+            }
+            .map_err(|_| ())?;
+            if returned < 8 {
+                return Err(());
+            }
+            Ok(u64::from_le_bytes(output))
+        }
+
+        fn read_temperature(&mut self) -> Result<Option<f32>, ()> {
+            match self.vendor {
+                Vendor::Intel => self.intel_temperature(),
+                Vendor::Amd => self.amd_temperature(),
+                Vendor::Unknown => Ok(None),
+            }
+        }
+
+        fn intel_temperature(&mut self) -> Result<Option<f32>, ()> {
+            let tjmax = match self.tjmax {
+                Some(t) => t,
+                None => {
+                    let raw = self.execute("ioctl_read_msr", &[MSR_TEMPERATURE_TARGET])?;
+                    let reported = ((raw >> 16) & 0xFF) as f32;
+                    // Some CPUs report 0 or nonsense here; 100 °C is the
+                    // standard fallback (and correct for Westmere Xeons
+                    // such as the W3680 if the field were ever empty).
+                    let t = if (60.0..=120.0).contains(&reported) {
+                        reported
+                    } else {
+                        100.0
+                    };
+                    self.tjmax = Some(t);
+                    t
+                }
+            };
+            // Package temperature first (hottest point of the package,
+            // matching the original skin); per-core status of whichever
+            // core this thread runs on as fallback.
+            for msr in [MSR_PACKAGE_THERM_STATUS, MSR_THERM_STATUS] {
+                let raw = self.execute("ioctl_read_msr", &[msr])?;
+                if raw & (1 << 31) == 0 {
+                    continue; // reading not valid
+                }
+                let readout = ((raw >> 16) & 0x7F) as f32;
+                let temp = tjmax - readout;
+                if temp > 0.0 && temp <= 120.0 {
+                    return Ok(Some(temp));
+                }
+            }
+            Ok(None)
+        }
+
+        fn amd_temperature(&mut self) -> Result<Option<f32>, ()> {
+            // SMN reads return a 32-bit register in the low bits.
+            let raw = self.execute("ioctl_read_smn", &[SMN_TCTL])? as u32;
+            // THM_TCON_CUR_TMP: bits 31:21 = temperature in 0.125 °C
+            // steps; bit 19 (CUR_TEMP_RANGE_SEL) set means the range is
+            // shifted by -49 °C. This is the conversion used by the
+            // Linux k10temp driver and LibreHardwareMonitor.
+            let mut temp = ((raw >> 21) & 0x7FF) as f32 * 0.125;
+            if raw & (1 << 19) != 0 {
+                temp -= 49.0;
+            }
+            // Note: this is Tctl. A few early Ryzen X/Threadripper models
+            // add a +10/+20 °C reporting offset on top of the die
+            // temperature; we deliberately report Tctl as-is rather than
+            // guessing a per-model table we cannot verify here.
+            if temp > 0.0 && temp <= 120.0 {
+                Ok(Some(temp))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    impl Drop for PawnIo {
+        fn drop(&mut self) {
+            self.close();
+        }
+    }
+
+    fn open_device() -> Option<HANDLE> {
+        let path: Vec<u16> = DEVICE_PATH.encode_utf16().chain([0]).collect();
+        // SAFETY: path is a valid NUL-terminated wide string.
+        unsafe {
+            CreateFileW(
+                PCWSTR(path.as_ptr()),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        }
+        .ok()
+    }
+
+    /// Best-effort start of the PawnIO driver service; all errors ignored
+    /// (not installed, already running, or not elevated).
+    fn start_pawnio_service() {
+        let name: Vec<u16> = "PawnIO\0".encode_utf16().collect();
+        // SAFETY: standard SCM calls with valid NUL-terminated strings;
+        // every opened handle is closed below.
+        unsafe {
+            let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
+                return;
+            };
+            if let Ok(service) = OpenServiceW(scm, PCWSTR(name.as_ptr()), SERVICE_START) {
+                let _ = StartServiceW(service, None);
+                let _ = CloseServiceHandle(service);
+            }
+            let _ = CloseServiceHandle(scm);
+        }
+    }
+
+    /// Locate a signed module file: `pawnio\` next to the exe first (the
+    /// installer's layout), then the exe directory and the working
+    /// directory (developer runs from a build tree).
+    fn find_module(file_name: &str) -> Option<PathBuf> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join("pawnio").join(file_name));
+                candidates.push(dir.join(file_name));
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("pawnio").join(file_name));
+            candidates.push(cwd.join(file_name));
+        }
+        candidates.into_iter().find(|p| p.is_file())
     }
 }
