@@ -23,9 +23,41 @@ pub const VENDOR_INTEL: u32 = 0x8086;
 pub struct AdapterInfo {
     pub name: String,
     pub vendor_id: u32,
+    pub device_id: u32,
+    pub dedicated_video_memory: u64,
+    pub flags: u32,
     pub integrated: bool,
     /// DXGI adapter LUID (low, high) for PDH instance matching.
     pub luid: (u32, i32),
+}
+
+impl AdapterInfo {
+    /// Vendor used for temperature dispatch. The adapter *name* wins over
+    /// the reported vendor id: on Mohamed's GTX 750 Ti machine the gauge
+    /// took the Intel IGCL path ("ControlLib.dll not found") even though
+    /// the card is NVIDIA, so vendor-id-only dispatch is not trustworthy
+    /// enough (misreported ids / virtual adapters / stale selection).
+    /// A name that clearly says NVIDIA/GeForce/GTX/RTX always uses NVML,
+    /// Radeon always ADL, Intel always IGCL; otherwise the DXGI vendor
+    /// id decides.
+    pub fn effective_vendor(&self) -> u32 {
+        let n = self.name.to_lowercase();
+        if n.contains("nvidia") || n.contains("geforce") || n.contains("gtx")
+            || n.contains("rtx") || n.contains("quadro") || n.contains("tesla")
+        {
+            VENDOR_NVIDIA
+        } else if n.contains("amd") || n.contains("radeon") || n.contains("ati ") {
+            VENDOR_AMD
+        } else if n.contains("intel") {
+            VENDOR_INTEL
+        } else {
+            self.vendor_id
+        }
+    }
+
+    fn known_vendor(&self) -> bool {
+        matches!(self.effective_vendor(), VENDOR_NVIDIA | VENDOR_AMD | VENDOR_INTEL)
+    }
 }
 
 pub struct Gpu {
@@ -38,6 +70,7 @@ pub struct Gpu {
     igcl: Option<Igcl>,
     igcl_hint: Option<&'static str>,
     next_retry: std::time::Instant,
+    last_logged_selection: Option<String>,
     #[cfg(windows)]
     pdh: Option<PdhGpuLoad>,
 }
@@ -47,9 +80,17 @@ impl Gpu {
         let adapters = enumerate_adapters();
         for a in &adapters {
             crate::diag::log(&format!(
-                "gpu: adapter '{}' vendor={:#06x} integrated={}",
-                a.name, a.vendor_id, a.integrated
+                "gpu: adapter '{}' vendor_id={:#06x} effective_vendor={:#06x} device={:#06x} dedicated_mb={} flags={:#x} integrated={} luid=({:#x},{:#x})",
+                a.name, a.vendor_id, a.effective_vendor(), a.device_id,
+                a.dedicated_video_memory / (1024 * 1024), a.flags, a.integrated,
+                a.luid.1 as u32, a.luid.0
             ));
+            if a.effective_vendor() != a.vendor_id {
+                crate::diag::log(&format!(
+                    "gpu: adapter '{}' name/vendor-id mismatch; trusting the name",
+                    a.name
+                ));
+            }
         }
         Self {
             adapters,
@@ -61,6 +102,7 @@ impl Gpu {
             igcl: None,
             igcl_hint: None,
             next_retry: std::time::Instant::now(),
+            last_logged_selection: None,
             #[cfg(windows)]
             pdh: PdhGpuLoad::new(),
         }
@@ -83,9 +125,15 @@ impl Gpu {
                 return Some(a.clone());
             }
         }
+        // Auto-pick: discrete known-vendor first (a real NVIDIA/AMD/Intel
+        // card), then any discrete, then integrated known-vendor, then
+        // whatever is first. This keeps a virtual/basic adapter that
+        // slipped through enumeration from winning over the real card.
         self.adapters
             .iter()
-            .find(|a| !a.integrated)
+            .find(|a| !a.integrated && a.known_vendor())
+            .or_else(|| self.adapters.iter().find(|a| !a.integrated))
+            .or_else(|| self.adapters.iter().find(|a| a.known_vendor()))
             .or_else(|| self.adapters.first())
             .cloned()
     }
@@ -100,7 +148,7 @@ impl Gpu {
         }
         // Load only the libraries some present adapter needs; retry
         // periodically so a driver installed later starts working.
-        let has = |v: u32| self.adapters.iter().any(|a| a.vendor_id == v);
+        let has = |v: u32| self.adapters.iter().any(|a| a.effective_vendor() == v);
         if self.nvml.is_none() && (has(VENDOR_NVIDIA) || self.adapters.is_empty()) {
             match Nvml::load() {
                 Ok(n) => {
@@ -110,7 +158,7 @@ impl Gpu {
                 Err(hint) => self.nvml_hint = Some(hint),
             }
         }
-        if self.adl.is_none() && has(VENDOR_AMD) {
+        if self.adl.is_none() && (has(VENDOR_AMD) || self.adapters.is_empty()) {
             match Adl::load() {
                 Ok(a) => {
                     self.adl = Some(a);
@@ -119,7 +167,7 @@ impl Gpu {
                 Err(hint) => self.adl_hint = Some(hint),
             }
         }
-        if self.igcl.is_none() && has(VENDOR_INTEL) {
+        if self.igcl.is_none() && (has(VENDOR_INTEL) || self.adapters.is_empty()) {
             match Igcl::load() {
                 Ok(i) => {
                     self.igcl = Some(i);
@@ -130,19 +178,12 @@ impl Gpu {
         }
     }
 
-    pub fn temperature(&mut self) -> (Option<f32>, Option<&'static str>) {
-        self.ensure_vendor_libs();
-        let Some(adapter) = self.selected() else {
-            // No DXGI adapters (or not Windows): fall back to any vendor
-            // library that loaded, else explain.
-            if let Some(n) = self.nvml.as_ref() {
-                if let Some(t) = n.temperature() {
-                    return (Some(t), None);
-                }
-            }
-            return (None, Some("no graphics adapter found"));
-        };
-        match adapter.vendor_id {
+    /// Temperature from one adapter via its (effective) vendor library.
+    fn temperature_for_adapter(
+        &mut self,
+        adapter: &AdapterInfo,
+    ) -> (Option<f32>, Option<&'static str>) {
+        match adapter.effective_vendor() {
             VENDOR_NVIDIA => match self.nvml.as_ref() {
                 Some(n) => match n.temperature_for(&adapter.name) {
                     Some(t) => (Some(t), None),
@@ -168,21 +209,93 @@ impl Gpu {
         }
     }
 
-    pub fn load(&mut self) -> Option<f32> {
-        let adapter = self.selected();
-        #[cfg(windows)]
-        if let Some(pdh) = self.pdh.as_mut() {
-            if let Some(v) = pdh.read(adapter.as_ref().map(|a| a.luid)) {
-                return Some(v);
+    pub fn temperature(&mut self) -> (Option<f32>, Option<&'static str>) {
+        self.ensure_vendor_libs();
+        let Some(adapter) = self.selected() else {
+            // No DXGI adapters (or not Windows): fall back to any vendor
+            // library that loaded, else explain.
+            if let Some(n) = self.nvml.as_ref() {
+                if let Some(t) = n.temperature() {
+                    return (Some(t), None);
+                }
+            }
+            if let Some(a) = self.adl.as_mut() {
+                if let Some(t) = a.temperature_for("") {
+                    return (Some(t), None);
+                }
+            }
+            if let Some(i) = self.igcl.as_mut() {
+                if let Some(t) = i.temperature() {
+                    return (Some(t), None);
+                }
+            }
+            return (None, Some("no graphics adapter found"));
+        };
+        let selection_key = format!(
+            "{}|{:#06x}|{:#06x}",
+            adapter.name,
+            adapter.vendor_id,
+            adapter.effective_vendor()
+        );
+        if self.last_logged_selection.as_deref() != Some(selection_key.as_str()) {
+            crate::diag::log(&format!(
+                "gpu: selected '{}' vendor_id={:#06x} effective_vendor={:#06x} integrated={}",
+                adapter.name,
+                adapter.vendor_id,
+                adapter.effective_vendor(),
+                adapter.integrated
+            ));
+            self.last_logged_selection = Some(selection_key);
+        }
+        let (temp, hint) = self.temperature_for_adapter(&adapter);
+        if temp.is_some() {
+            return (temp, None);
+        }
+        // Selected adapter's vendor path failed: try the other adapters
+        // (discrete first) before giving up, so one misdetected/virtual
+        // adapter cannot blank the gauge while a real card is present.
+        // The hint shown still names the selected adapter's library.
+        let mut others: Vec<AdapterInfo> = self
+            .adapters
+            .iter()
+            .filter(|a| a.name != adapter.name || a.luid != adapter.luid)
+            .cloned()
+            .collect();
+        others.sort_by_key(|a| a.integrated);
+        for other in &others {
+            let (t, _) = self.temperature_for_adapter(other);
+            if let Some(t) = t {
+                crate::diag::log(&format!(
+                    "gpu: temp fallback: selected '{}' failed ({:?}), using '{}'",
+                    adapter.name, hint, other.name
+                ));
+                return (Some(t), None);
             }
         }
-        match adapter.map(|a| a.vendor_id) {
-            Some(VENDOR_AMD) => self
-                .adl
-                .as_mut()
-                .and_then(|a| a.activity())
-                .or_else(|| self.nvml.as_ref().and_then(|n| n.utilization())),
-            _ => self.nvml.as_ref().and_then(|n| n.utilization()),
+        (None, hint)
+    }
+
+    pub fn load(&mut self) -> Option<f32> {
+        self.ensure_vendor_libs();
+        let adapter = self.selected();
+        let mut pdh_value = None;
+        #[cfg(windows)]
+        if let Some(pdh) = self.pdh.as_mut() {
+            pdh_value = pdh.read(adapter.as_ref().map(|a| a.luid));
+        }
+        let vendor_value = match adapter.as_ref().map(|a| a.effective_vendor()) {
+            Some(VENDOR_AMD) => self.adl.as_mut().and_then(|a| a.activity()),
+            Some(VENDOR_NVIDIA) => self.nvml.as_ref().and_then(|n| n.utilization()),
+            _ => None,
+        };
+        // PDH filtered to the wrong LUID reads a flat 0% while the card
+        // is busy; the vendor counter is the floor. Both are real
+        // readings of the same card, so taking the max cannot invent
+        // load that is not there beyond counter sampling differences.
+        match (pdh_value, vendor_value) {
+            (Some(p), Some(v)) => Some(p.max(v)),
+            (Some(p), None) => Some(p),
+            (None, v) => v,
         }
     }
 }
@@ -212,12 +325,27 @@ fn enumerate_adapters() -> Vec<AdapterInfo> {
                 .trim_end_matches('\0')
                 .trim()
                 .to_owned();
-            if name.is_empty() || name.contains("Microsoft Basic") {
+            // Skip software/virtual adapters: Microsoft Basic/Remote
+            // (vendor 0x1414), DXGI_ADAPTER_FLAG_SOFTWARE (0x2). They have
+            // no temperature sensor and must never be auto-picked.
+            let software = desc.Flags & 0x2 != 0
+                || desc.VendorId == 0x1414
+                || name.contains("Microsoft Basic")
+                || name.contains("Microsoft Remote")
+                || name.contains("Remote Display");
+            if name.is_empty() || software {
+                crate::diag::log(&format!(
+                    "gpu: skipping software/virtual adapter '{name}' vendor={:#06x} flags={:#x}",
+                    desc.VendorId, desc.Flags
+                ));
                 continue;
             }
             out.push(AdapterInfo {
                 name,
                 vendor_id: desc.VendorId,
+                device_id: desc.DeviceId,
+                dedicated_video_memory: desc.DedicatedVideoMemory as u64,
+                flags: desc.Flags,
                 integrated: desc.DedicatedVideoMemory < 512 * 1024 * 1024,
                 luid: (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart),
             });
@@ -421,6 +549,7 @@ struct PdhGpuLoad {
     query: windows::Win32::System::Performance::PDH_HQUERY,
     counter: windows::Win32::System::Performance::PDH_HCOUNTER,
     primed: bool,
+    logged_instances: bool,
 }
 
 #[cfg(windows)]
@@ -449,6 +578,7 @@ impl PdhGpuLoad {
             query,
             counter,
             primed: false,
+            logged_instances: false,
         })
     }
 
@@ -501,26 +631,51 @@ impl PdhGpuLoad {
             // pid_1234_luid_0x00000000_0x0000ABCD_phys_0_eng_0_engtype_3D;
             // sum only the selected adapter's engines so an iGPU + dGPU
             // machine shows the chosen card, not both added together.
-            let wanted =
-                luid.map(|(low, high)| format!("luid_0x{:08x}_0x{:08x}", high as u32, low));
+            // Parse the luid_0xHIGH_0xLOW segments numerically instead of
+            // string-matching a zero-padded form: instance naming width
+            // varies between Windows builds, and a missed match silently
+            // summed every adapter (or, with the old fallback, looked
+            // like a flat 0% for the selected card).
+            let parse_luid = |name: &str| -> Option<(u32, u32)> {
+                let parts: Vec<&str> = name.split('_').collect();
+                let pos = parts.iter().position(|p| *p == "luid")?;
+                let high = u32::from_str_radix(
+                    parts.get(pos + 1)?.trim_start_matches("0x"),
+                    16,
+                )
+                .ok()?;
+                let low = u32::from_str_radix(
+                    parts.get(pos + 2)?.trim_start_matches("0x"),
+                    16,
+                )
+                .ok()?;
+                Some((high, low))
+            };
             let mut matched = 0usize;
             let mut total = 0f64;
             let mut fallback = 0f64;
             for item in items {
                 let value = item.FmtValue.Anonymous.doubleValue;
                 fallback += value;
-                if let Some(wanted) = &wanted {
+                if let Some((low, high)) = luid {
                     let name = item.szName.to_string().unwrap_or_default().to_lowercase();
-                    if name.contains(wanted.as_str()) {
+                    if parse_luid(&name) == Some((high as u32, low)) {
                         matched += 1;
                         total += value;
                     }
                 }
             }
-            if wanted.is_some() && matched == 0 {
+            if !self.logged_instances {
+                self.logged_instances = true;
+                crate::diag::log(&format!(
+                    "gpu: PDH instances={} matched_selected_luid={} luid={:?}",
+                    count, matched, luid
+                ));
+            }
+            if luid.is_some() && matched == 0 {
                 crate::diag::log("gpu: PDH no instances for selected adapter LUID, using total");
                 total = fallback;
-            } else if wanted.is_none() {
+            } else if luid.is_none() {
                 total = fallback;
             }
             Some((total as f32).clamp(0.0, 100.0))

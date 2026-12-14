@@ -254,6 +254,11 @@ fn main() -> eframe::Result {
     let width = dial * 2.0 + cfg.gap * cfg.scale;
     let mut viewport = ViewportBuilder::default()
         .with_title("Compact Hardware Gauges")
+        .with_icon(std::sync::Arc::new(egui::IconData {
+            rgba: include_bytes!("../assets/icon-64.rgba").to_vec(),
+            width: 64,
+            height: 64,
+        }))
         .with_inner_size([width, dial])
         .with_decorations(false)
         .with_transparent(true)
