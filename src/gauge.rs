@@ -7,7 +7,6 @@
 use eframe::egui::{pos2, Color32, FontId, Painter, Pos2, Rect, Stroke, Vec2};
 
 pub const GAUGE_SIZE: f32 = 116.0;
-pub const GAUGE_GAP: f32 = 8.0;
 
 const DIAL_START: f32 = 143.0;
 const DIAL_SWEEP: f32 = 254.0;
@@ -65,30 +64,34 @@ fn temp_color(spec: &GaugeSpec, temp: Option<f32>) -> Color32 {
     }
 }
 
-/// Paint one gauge into `rect` (expected `GAUGE_SIZE` square).
+/// Paint one gauge into `rect` (square, `GAUGE_SIZE` at scale 1).
+/// `hint` is a short reason shown under an `N/A` temperature (e.g.
+/// "run as admin") so a missing reading explains itself.
 pub fn paint(
     painter: &Painter,
     rect: Rect,
     spec: &GaugeSpec,
     temp: Option<f32>,
     load: Option<f32>,
+    hint: Option<&str>,
 ) {
     let center = rect.center();
     let s = rect.width() / GAUGE_SIZE; // scale factor vs. original pixels
 
     // Bezel + dial face (gradients of the original approximated with
     // layered circles; exact stops are in @Resources/Variables.inc).
-    painter.circle_filled(center, 57.1 * s, Color32::from_rgb(28, 33, 39));
-    painter.circle_stroke(
-        center,
-        57.1 * s,
-        Stroke::new(0.8 * s, Color32::from_rgba_unmultiplied(146, 162, 172, 160)),
-    );
-    painter.circle_filled(center, 53.2 * s, Color32::from_rgb(20, 25, 31));
+    painter.circle_filled(center, 57.1 * s, Color32::from_rgb(34, 41, 49));
+    // Identity ring in the gauge colour — always visible, even when the
+    // temperature is N/A and there is no coloured arc/needle to show.
+    // (First Windows test: with both temps N/A and loads at 4–7% the
+    // gauges read as plain black discs; the accent must not depend on
+    // having a value to draw.)
+    painter.circle_stroke(center, 56.4 * s, Stroke::new(2.2 * s, spec.accent));
+    painter.circle_filled(center, 53.2 * s, Color32::from_rgb(24, 30, 37));
     painter.circle_stroke(
         center,
         53.2 * s,
-        Stroke::new(0.75 * s, Color32::from_rgba_unmultiplied(90, 105, 118, 120)),
+        Stroke::new(1.0 * s, spec.accent.gamma_multiply(0.55)),
     );
 
     // Ticks: 17 over the dial sweep, every 4th is a main tick.
@@ -97,9 +100,9 @@ pub fn paint(
         let main = i % 4 == 0;
         let (r0, r1) = if main { (45.5, 51.0) } else { (48.0, 51.0) };
         let color = if main {
-            Color32::from_rgba_unmultiplied(185, 199, 208, 215)
+            Color32::from_rgba_unmultiplied(205, 218, 226, 235)
         } else {
-            Color32::from_rgba_unmultiplied(151, 171, 185, 143)
+            Color32::from_rgba_unmultiplied(170, 190, 202, 180)
         };
         painter.line_segment(
             [polar(center, r0 * s, deg), polar(center, r1 * s, deg)],
@@ -108,10 +111,9 @@ pub fn paint(
     }
 
     // Temperature track + arc (radius ~42.5 in the original).
-    let track = Color32::from_rgba_unmultiplied(110, 133, 149, 79);
     painter.add(eframe::egui::Shape::line(
         arc_points(center, 42.5 * s, DIAL_START, DIAL_SWEEP),
-        Stroke::new(1.6 * s, track),
+        Stroke::new(3.4 * s, spec.accent.gamma_multiply(0.32)),
     ));
     let color = temp_color(spec, temp);
     if let Some(t) = temp {
@@ -119,7 +121,7 @@ pub fn paint(
         if frac > 0.0 {
             painter.add(eframe::egui::Shape::line(
                 arc_points(center, 42.5 * s, DIAL_START, DIAL_SWEEP * frac),
-                Stroke::new(1.6 * s, color.gamma_multiply(0.71)),
+                Stroke::new(4.2 * s, color),
             ));
         }
         // Needle.
@@ -135,17 +137,16 @@ pub fn paint(
     }
 
     // Load arc along the bottom: from 124° sweeping -68° (original).
-    let load_track = Color32::from_rgba_unmultiplied(117, 137, 151, 101);
     painter.add(eframe::egui::Shape::line(
         arc_points(center, 48.2 * s, 124.0, -68.0),
-        Stroke::new(1.8 * s, load_track),
+        Stroke::new(3.2 * s, spec.accent.gamma_multiply(0.30)),
     ));
     if let Some(l) = load {
         let frac = (l / 100.0).clamp(0.0, 1.0);
         if frac > 0.0 {
             painter.add(eframe::egui::Shape::line(
                 arc_points(center, 48.2 * s, 124.0, -68.0 * frac),
-                Stroke::new(1.8 * s, spec.accent.gamma_multiply(0.9)),
+                Stroke::new(3.8 * s, spec.accent),
             ));
         }
     }
@@ -156,7 +157,7 @@ pub fn paint(
             rect.min + Vec2::new(47.0 * s, 72.5 * s),
             rect.min + Vec2::new(69.0 * s, 72.5 * s),
         ],
-        Stroke::new(0.65 * s, Color32::from_rgba_unmultiplied(130, 148, 160, 49)),
+        Stroke::new(0.8 * s, spec.accent.gamma_multiply(0.45)),
     );
 
     // Scale marks at the original coordinates.
@@ -184,7 +185,7 @@ pub fn paint(
         rect.min + Vec2::new(58.0 * s, 34.5 * s),
         eframe::egui::Align2::CENTER_CENTER,
         label.trim_end(),
-        FontId::proportional(11.0 * s),
+        FontId::proportional(12.5 * s),
         spec.accent,
     );
 
@@ -200,6 +201,18 @@ pub fn paint(
         FontId::proportional(temp_size * s),
         Color32::from_rgb(240, 246, 250),
     );
+
+    if temp.is_none() {
+        if let Some(hint) = hint {
+            painter.text(
+                rect.min + Vec2::new(58.0 * s, 68.0 * s),
+                eframe::egui::Align2::CENTER_CENTER,
+                hint,
+                FontId::proportional(7.5 * s),
+                Color32::from_rgb(242, 181, 77),
+            );
+        }
+    }
 
     // Load, below the divider.
     let load_text = match load {

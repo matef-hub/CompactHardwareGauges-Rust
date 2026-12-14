@@ -1,14 +1,24 @@
-//! Tiny persisted config: window position + always-on-top, stored as
-//! `key=value` lines in `%APPDATA%\CompactHardwareGauges\config.txt`
-//! (the Rainmeter skins saved position the same way).
+//! Tiny persisted config: window position, always-on-top, gauge size,
+//! gap between the gauges and their order, stored as `key=value` lines
+//! in `%APPDATA%\CompactHardwareGauges\config.txt` (the Rainmeter skins
+//! saved position the same way). Edited via the right-click menu.
 
 use std::path::PathBuf;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Config {
     pub x: Option<f32>,
     pub y: Option<f32>,
     pub always_on_top: bool,
+    /// Gauge size multiplier vs. the original 116 px dial (0.6–2.5).
+    pub scale: f32,
+    /// Gap between the two gauges, in original-scale pixels (0–80).
+    pub gap: f32,
+    /// false = CPU left / GPU right (original), true = swapped.
+    pub gpu_first: bool,
+    /// Selected graphics adapter (DXGI description). None = auto-pick
+    /// (discrete preferred over integrated).
+    pub gpu_name: Option<String>,
 }
 
 impl Default for Config {
@@ -17,7 +27,25 @@ impl Default for Config {
             x: None,
             y: None,
             always_on_top: true,
+            scale: 1.0,
+            gap: 8.0,
+            gpu_first: false,
+            gpu_name: None,
         }
+    }
+}
+
+impl Config {
+    pub fn clamped(mut self) -> Self {
+        if !self.scale.is_finite() {
+            self.scale = 1.0;
+        }
+        if !self.gap.is_finite() {
+            self.gap = 8.0;
+        }
+        self.scale = self.scale.clamp(0.6, 2.5);
+        self.gap = self.gap.clamp(0.0, 80.0);
+        self
     }
 }
 
@@ -44,10 +72,22 @@ pub fn load() -> Config {
             ("x", v) => cfg.x = v.parse().ok(),
             ("y", v) => cfg.y = v.parse().ok(),
             ("always_on_top", v) => cfg.always_on_top = v == "1",
+            ("scale", v) => {
+                if let Ok(s) = v.parse() {
+                    cfg.scale = s;
+                }
+            }
+            ("gap", v) => {
+                if let Ok(g) = v.parse() {
+                    cfg.gap = g;
+                }
+            }
+            ("gpu_first", v) => cfg.gpu_first = v == "1",
+            ("gpu_name", v) if !v.is_empty() => cfg.gpu_name = Some(v.to_owned()),
             _ => {}
         }
     }
-    cfg
+    cfg.clamped()
 }
 
 pub fn save(cfg: &Config) {
@@ -63,5 +103,11 @@ pub fn save(cfg: &Config) {
         text += &format!("y={y}\n");
     }
     text += &format!("always_on_top={}\n", cfg.always_on_top as u8);
+    text += &format!("scale={}\n", cfg.scale);
+    text += &format!("gap={}\n", cfg.gap);
+    text += &format!("gpu_first={}\n", cfg.gpu_first as u8);
+    if let Some(name) = &cfg.gpu_name {
+        text += &format!("gpu_name={name}\n");
+    }
     let _ = std::fs::write(path, text);
 }

@@ -15,10 +15,8 @@ same dials, same colours, same geometry, one program instead of four.
 
 > **The image above is a preview, not a screenshot.** The gauges are painted by
 > `src/gauge.rs`, and the preview is generated from that same geometry and colour
-> code as vector SVG, so it stays sharp at any size. No build has run on real
-> Windows hardware yet, so there is no
-> screenshot to show. The readings in it (CPU 54 °C / 23 %, GPU 61 °C / 47 %) are
-> illustrative, not measured.
+> code as vector SVG, so it stays sharp at any size. The readings in it
+> (CPU 54 °C / 23 %, GPU 61 °C / 47 %) are illustrative, not measured.
 
 ## What it looks like
 
@@ -51,16 +49,17 @@ with the app and the one driver CPU temperature needs already inside it.
 | --- | --- |
 | **CPU temperature** | Hottest package/core, read through the bundled PawnIO driver (Intel package/core MSRs, AMD SMN Tctl) |
 | **CPU load** | Total CPU load from Win32 `GetSystemTimes` |
-| **GPU temperature** | GPU core temperature through NVML from the NVIDIA driver. AMD ADL is stubbed and returns `N/A` for now |
-| **GPU load** | 3D engine load from Windows performance counters (PDH `GPU Engine`, vendor-neutral), with NVML utilization as fallback |
+| **GPU temperature** | GPU core temperature from the vendor driver library: NVIDIA NVML, AMD ADL (discrete + APU integrated), Intel IGCL (integrated + Arc) |
+| **Any graphics card** | Adapters enumerated via DXGI, integrated included; discrete preferred by default, specific card selectable in the right-click menu; load filtered to the selected adapter |
+| **GPU load** | 3D engine load from Windows performance counters (PDH `GPU Engine`, vendor-neutral, per-adapter), vendor utilization/activity as fallback |
 | **Colours** | CPU cyan `99,209,229`, GPU green `154,214,75` |
 | **Warning colours** | The accent turns amber at CPU 70 °C / GPU 75 °C, red at CPU 85 °C / GPU 88 °C |
 | **Dial** | 116 px, 20–100 °C over a 254° sweep starting at 143°, main scale marks at 20/40/60/80/100, load arc along the bottom |
 | **Refresh** | Every 3 seconds |
-| **Missing readings** | Shown as `N/A`. Values are never faked, estimated, or carried over from the last successful read |
+| **Missing readings** | Shown as `N/A` with the reason under it; details in `%LOCALAPPDATA%\CompactHardwareGauges\diagnostics.log`. Values are never faked |
 | **Window** | Borderless, transparent, draggable anywhere, always-on-top by default, no taskbar button |
-| **Remembers** | Window position and the always-on-top choice, in `%APPDATA%\CompactHardwareGauges\config.txt` |
-| **Right-click** | Toggle always-on-top, or exit |
+| **Remembers** | Window position, size, gap, gauge order, selected GPU and always-on-top, in `%APPDATA%\CompactHardwareGauges\config.txt` |
+| **Right-click** | Gauge size (slider/presets, or mouse wheel), gap between gauges, CPU/GPU order, graphics-card selection, always-on-top, restart as administrator, diagnostics log, exit |
 
 ## Install
 
@@ -106,8 +105,13 @@ yet, so SmartScreen warns about an unknown publisher. Choose **More info** →
   with a backoff and shows `N/A` in the meantime.
 - Your CPU is not covered by the bundled modules (Intel MSR and AMD Family 17).
 
-**GPU temperature shows `N/A`.** There is no NVIDIA GPU with a working driver on
-the machine. AMD support is planned but not implemented, so AMD cards show `N/A`.
+**GPU temperature shows `N/A`.** The reason is printed under the `N/A`, and
+`%LOCALAPPDATA%\CompactHardwareGauges\diagnostics.log` (right-click → Open
+diagnostics log) records which adapters were found and which vendor library
+paths were tried. NVIDIA needs `nvml.dll` (System32 on DCH drivers, the NVSMI
+folder on older/standard drivers — both are searched), AMD needs
+`atiadlxx.dll`, Intel needs `ControlLib.dll`; all ship with the graphics
+driver. On multi-GPU machines, check the right-click graphics-card selection.
 
 **What actually needs administrator rights?** Only the CPU temperature path:
 installing the PawnIO driver, and opening its device at run time. CPU load, GPU
@@ -128,9 +132,12 @@ delete `%APPDATA%\CompactHardwareGauges\config.txt` to let Windows place it agai
 - **CPU load** — Win32 `GetSystemTimes` deltas. No driver, no performance-counter
   setup.
 - **GPU load** — PDH `\GPU Engine(*engtype_3D)\Utilization Percentage` summed
-  over engines (vendor-neutral), NVML utilization as fallback.
-- **GPU temperature** — NVML from `nvml.dll`, loaded at run time so there is no
-  link-time dependency on NVIDIA software. AMD ADL is stubbed in the same shape.
+  over the selected adapter's engines (matched by LUID, vendor-neutral),
+  vendor utilization/activity as fallback.
+- **GPU temperature** — vendor library loaded at run time (no link-time
+  dependency): NVML (`nvml.dll`, System32 + NVSMI paths), AMD ADL
+  (`atiadlxx.dll`, Overdrive6/N/5), Intel IGCL (`ControlLib.dll` temperature
+  sensors). Adapters come from DXGI enumeration.
 - **CPU temperature** — the PawnIO driver's documented IOCTL protocol: vendor
   detected by CPUID, Intel reads TjMax and the package therm status, AMD reads
   SMN Tctl. Any failure, or an implausible value, yields `N/A`.
@@ -163,16 +170,16 @@ including the PawnIO driver, is built by GitHub Actions on a Windows runner — 
 
 ## Status
 
-Early development. The UI, CPU load, GPU load, NVIDIA GPU temperature and the
-PawnIO CPU temperature path are implemented, and CI builds a Windows installer
-and publishes a release for every `v*` tag.
-
-Not verified yet: nothing here has been run on real Windows hardware. The first
-test build is meant for the target machine, and the CPU temperature path and the
-elevated logon task are the parts that still need checking there. AMD GPU
-temperature support is planned. Readings that cannot be read are always shown as
-`N/A`; values are never faked. [`PLAN.md`](PLAN.md) has the architecture and the
-honest verification status.
+Early development. First real Windows test (Xeon W3680 + GTX 750 Ti): gauges
+and both loads worked, both temperatures showed `N/A` — NVML was loaded by
+bare name only (older drivers keep `nvml.dll` in the NVSMI folder, not
+System32) and the installer launched the app non-elevated. Both are fixed;
+colours, size/gap/order controls and any-GPU support (DXGI enumeration, AMD
+ADL, Intel IGCL, per-adapter load, GPU selection) were added in the same
+pass. The AMD/Intel temperature paths are implemented from the public SDK
+signatures but not yet verified on AMD/Intel hardware. Readings that cannot
+be read are shown as `N/A` with a reason; values are never faked.
+[`PLAN.md`](PLAN.md) has the architecture and the honest verification status.
 
 ## License
 

@@ -1,6 +1,6 @@
 [package]
 name = "compact-hardware-gauges"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Standalone Rust CPU/GPU temperature + load desktop gauges (successor to the Rainmeter skins)"
 license = "MIT"
@@ -29,6 +29,11 @@ windows = { version = "0.61", features = [
     # calls to best-effort start its service if it is demand-start.
     "Win32_System_IO",
     "Win32_System_Services",
+    # ShellExecuteW "runas" for the restart-as-administrator menu item.
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    # DXGI adapter enumeration (any vendor, integrated included).
+    "Win32_Graphics_Dxgi",
 ] }
 
 [profile.release]

@@ -1,45 +1,234 @@
-//! GPU temperature + load.
+//! GPU temperature + load for any graphics card, integrated included.
 //!
-//! Temperature: NVML (`nvml.dll`, shipped with the NVIDIA driver) loaded
-//! dynamically, so machines without NVIDIA hardware simply get `N/A`.
-//! AMD ADL (`atiadlxx.dll`) is the equivalent path and is stubbed with the
-//! same shape — it needs a Windows + AMD machine to verify, so it returns
-//! `None` for now rather than guessing.
-//!
-//! Load: PDH `\GPU Engine(*engtype_3D)\Utilization Percentage` summed over
-//! engines — vendor-neutral (NVIDIA/AMD/Intel), pure Win32. Falls back to
-//! NVML utilization if PDH is unavailable.
+//! Adapters are enumerated via DXGI (vendor-neutral): name, vendor id,
+//! dedicated memory (discrete vs integrated heuristic) and LUID. The
+//! gauge shows the user-selected adapter, or auto-picks discrete over
+//! integrated. Temperature comes from the vendor library, dynamically
+//! loaded so missing vendors are simply unavailable:
+//! - NVIDIA: NVML (`nvml.dll`, System32 or the older NVSMI folder)
+//! - AMD discrete + APU integrated: ADL (`atiadlxx.dll`, Overdrive6/N/5)
+//! - Intel integrated + Arc: IGCL (`ControlLib.dll`, temperature sensors)
+//! Load: PDH `\GPU Engine(*engtype_3D)\Utilization Percentage`, filtered
+//! to the selected adapter's LUID — vendor-neutral, pure Win32. Vendor
+//! utilization/activity is the fallback. Unavailable readings are `N/A`
+//! with a logged reason, never faked.
+
+use std::sync::{Arc, Mutex};
+
+pub const VENDOR_NVIDIA: u32 = 0x10DE;
+pub const VENDOR_AMD: u32 = 0x1002;
+pub const VENDOR_INTEL: u32 = 0x8086;
+
+#[derive(Clone, Debug)]
+pub struct AdapterInfo {
+    pub name: String,
+    pub vendor_id: u32,
+    pub integrated: bool,
+    /// DXGI adapter LUID (low, high) for PDH instance matching.
+    pub luid: (u32, i32),
+}
 
 pub struct Gpu {
+    adapters: Vec<AdapterInfo>,
+    selected_name: Arc<Mutex<Option<String>>>,
     nvml: Option<Nvml>,
+    nvml_hint: Option<&'static str>,
+    adl: Option<Adl>,
+    adl_hint: Option<&'static str>,
+    igcl: Option<Igcl>,
+    igcl_hint: Option<&'static str>,
+    next_retry: std::time::Instant,
     #[cfg(windows)]
     pdh: Option<PdhGpuLoad>,
 }
 
 impl Gpu {
-    pub fn new() -> Self {
+    pub fn new(selected_name: Arc<Mutex<Option<String>>>) -> Self {
+        let adapters = enumerate_adapters();
+        for a in &adapters {
+            crate::diag::log(&format!(
+                "gpu: adapter '{}' vendor={:#06x} integrated={}",
+                a.name, a.vendor_id, a.integrated
+            ));
+        }
         Self {
-            nvml: Nvml::load(),
+            adapters,
+            selected_name,
+            nvml: None,
+            nvml_hint: None,
+            adl: None,
+            adl_hint: None,
+            igcl: None,
+            igcl_hint: None,
+            next_retry: std::time::Instant::now(),
             #[cfg(windows)]
             pdh: PdhGpuLoad::new(),
         }
     }
 
-    pub fn temperature(&mut self) -> Option<f32> {
-        self.nvml.as_ref().and_then(|n| n.temperature())
-        // TODO(windows+amd): ADL2_Adapter_AdapterInfo_Get +
-        // ADL2_Overdrive6_Temperature_Get via atiadlxx.dll.
+    pub fn adapters(&self) -> Vec<AdapterInfo> {
+        self.adapters.clone()
+    }
+
+    /// The adapter the gauge currently shows: user selection if it still
+    /// exists, else discrete preferred over integrated, else the first.
+    pub fn selected(&self) -> Option<AdapterInfo> {
+        let wanted = self
+            .selected_name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(name) = wanted {
+            if let Some(a) = self.adapters.iter().find(|a| a.name == name) {
+                return Some(a.clone());
+            }
+        }
+        self.adapters
+            .iter()
+            .find(|a| !a.integrated)
+            .or_else(|| self.adapters.first())
+            .cloned()
+    }
+
+    fn ensure_vendor_libs(&mut self) {
+        if std::time::Instant::now() < self.next_retry {
+            return;
+        }
+        self.next_retry = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        if self.adapters.is_empty() {
+            self.adapters = enumerate_adapters();
+        }
+        // Load only the libraries some present adapter needs; retry
+        // periodically so a driver installed later starts working.
+        let has = |v: u32| self.adapters.iter().any(|a| a.vendor_id == v);
+        if self.nvml.is_none() && (has(VENDOR_NVIDIA) || self.adapters.is_empty()) {
+            match Nvml::load() {
+                Ok(n) => {
+                    self.nvml = Some(n);
+                    self.nvml_hint = None;
+                }
+                Err(hint) => self.nvml_hint = Some(hint),
+            }
+        }
+        if self.adl.is_none() && has(VENDOR_AMD) {
+            match Adl::load() {
+                Ok(a) => {
+                    self.adl = Some(a);
+                    self.adl_hint = None;
+                }
+                Err(hint) => self.adl_hint = Some(hint),
+            }
+        }
+        if self.igcl.is_none() && has(VENDOR_INTEL) {
+            match Igcl::load() {
+                Ok(i) => {
+                    self.igcl = Some(i);
+                    self.igcl_hint = None;
+                }
+                Err(hint) => self.igcl_hint = Some(hint),
+            }
+        }
+    }
+
+    pub fn temperature(&mut self) -> (Option<f32>, Option<&'static str>) {
+        self.ensure_vendor_libs();
+        let Some(adapter) = self.selected() else {
+            // No DXGI adapters (or not Windows): fall back to any vendor
+            // library that loaded, else explain.
+            if let Some(n) = self.nvml.as_ref() {
+                if let Some(t) = n.temperature() {
+                    return (Some(t), None);
+                }
+            }
+            return (None, Some("no graphics adapter found"));
+        };
+        match adapter.vendor_id {
+            VENDOR_NVIDIA => match self.nvml.as_ref() {
+                Some(n) => match n.temperature_for(&adapter.name) {
+                    Some(t) => (Some(t), None),
+                    None => (None, Some("NVML read failed")),
+                },
+                None => (None, self.nvml_hint.or(Some("nvml.dll not found"))),
+            },
+            VENDOR_AMD => match self.adl.as_mut() {
+                Some(a) => match a.temperature_for(&adapter.name) {
+                    Some(t) => (Some(t), None),
+                    None => (None, Some("ADL read failed")),
+                },
+                None => (None, self.adl_hint.or(Some("atiadlxx.dll not found"))),
+            },
+            VENDOR_INTEL => match self.igcl.as_mut() {
+                Some(i) => match i.temperature() {
+                    Some(t) => (Some(t), None),
+                    None => (None, Some("Intel temp unavailable")),
+                },
+                None => (None, self.igcl_hint.or(Some("ControlLib.dll not found"))),
+            },
+            _ => (None, Some("unsupported GPU vendor")),
+        }
     }
 
     pub fn load(&mut self) -> Option<f32> {
+        let adapter = self.selected();
         #[cfg(windows)]
         if let Some(pdh) = self.pdh.as_mut() {
-            if let Some(v) = pdh.read() {
+            if let Some(v) = pdh.read(adapter.as_ref().map(|a| a.luid)) {
                 return Some(v);
             }
         }
-        self.nvml.as_ref().and_then(|n| n.utilization())
+        match adapter.map(|a| a.vendor_id) {
+            Some(VENDOR_AMD) => self
+                .adl
+                .as_mut()
+                .and_then(|a| a.activity())
+                .or_else(|| self.nvml.as_ref().and_then(|n| n.utilization())),
+            _ => self.nvml.as_ref().and_then(|n| n.utilization()),
+        }
     }
+}
+
+/// DXGI adapter enumeration (Windows). Integrated heuristic: under
+/// 512 MiB of dedicated video memory (APUs/iGPUs report a small carve-out
+/// or none; discrete cards report gigabytes).
+#[cfg(windows)]
+fn enumerate_adapters() -> Vec<AdapterInfo> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    let mut out = Vec::new();
+    // SAFETY: standard DXGI factory/adapter enumeration; COM objects are
+    // reference-counted by the windows crate wrappers.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            crate::diag::log("gpu: CreateDXGIFactory1 failed");
+            return out;
+        };
+        for index in 0..16 {
+            let Ok(adapter) = factory.EnumAdapters1(index) else {
+                break;
+            };
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            let name = String::from_utf16_lossy(&desc.Description)
+                .trim_end_matches('\0')
+                .trim()
+                .to_owned();
+            if name.is_empty() || name.contains("Microsoft Basic") {
+                continue;
+            }
+            out.push(AdapterInfo {
+                name,
+                vendor_id: desc.VendorId,
+                integrated: desc.DedicatedVideoMemory < 512 * 1024 * 1024,
+                luid: (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart),
+            });
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn enumerate_adapters() -> Vec<AdapterInfo> {
+    Vec::new()
 }
 
 // ---------------------------------------------------------------- NVML ---
@@ -55,7 +244,8 @@ struct NvmlUtilization {
 
 struct Nvml {
     _lib: libloading::Library,
-    device: NvmlDevice,
+    /// (device handle, name) per NVML device, for adapter matching.
+    devices: Vec<(NvmlDevice, String)>,
     get_temperature: unsafe extern "C" fn(NvmlDevice, u32, *mut u32) -> NvmlReturn,
     get_utilization: unsafe extern "C" fn(NvmlDevice, *mut NvmlUtilization) -> NvmlReturn,
 }
@@ -64,53 +254,162 @@ struct Nvml {
 unsafe impl Send for Nvml {}
 
 impl Nvml {
-    fn load() -> Option<Self> {
+    /// Candidate nvml.dll locations. A bare `nvml.dll` search only finds
+    /// the DCH-driver copy in System32; standard/older drivers (e.g. the
+    /// last Kepler drivers for a GTX 750 Ti) keep it in the NVSMI folder,
+    /// which is not on the DLL search path — that is the most likely
+    /// reason GPU temperature was N/A on the target machine while PDH
+    /// load worked. NVIDIA documents both locations and says to
+    /// LoadLibrary with the full path.
+    fn candidate_paths() -> Vec<std::path::PathBuf> {
+        use std::path::PathBuf;
+        let mut paths = vec![PathBuf::from("nvml.dll")];
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            paths.push(PathBuf::from(root).join("System32").join("nvml.dll"));
+        }
+        for var in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(dir) = std::env::var_os(var) {
+                paths.push(
+                    PathBuf::from(dir)
+                        .join("NVIDIA Corporation")
+                        .join("NVSMI")
+                        .join("nvml.dll"),
+                );
+            }
+        }
+        paths.push(PathBuf::from(
+            r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll",
+        ));
+        paths.dedup();
+        paths
+    }
+
+    fn load() -> Result<Self, &'static str> {
+        let mut last_hint = "nvml.dll not found";
+        for path in Self::candidate_paths() {
+            match Self::load_from(&path) {
+                Ok(nvml) => {
+                    crate::diag::log(&format!("gpu: NVML loaded from {}", path.display()));
+                    return Ok(nvml);
+                }
+                Err(hint) => {
+                    crate::diag::log(&format!(
+                        "gpu: NVML load failed at {} ({hint})",
+                        path.display()
+                    ));
+                    last_hint = hint;
+                }
+            }
+        }
+        Err(last_hint)
+    }
+
+    fn load_from(path: &std::path::Path) -> Result<Self, &'static str> {
         // SAFETY: loading the driver-provided NVML library; every symbol is
         // resolved and null-checked before use, and signatures follow the
         // public NVML API.
         unsafe {
-            let lib = libloading::Library::new("nvml.dll").ok()?;
-            let init: libloading::Symbol<unsafe extern "C" fn() -> NvmlReturn> =
-                lib.get(b"nvmlInit_v2\0").ok()?;
-            if init() != 0 {
-                return None;
+            let lib = libloading::Library::new(path).map_err(|_| "nvml.dll not found")?;
+            // Older drivers export the unversioned names only.
+            let init: libloading::Symbol<unsafe extern "C" fn() -> NvmlReturn> = lib
+                .get(b"nvmlInit_v2\0")
+                .or_else(|_| lib.get(b"nvmlInit\0"))
+                .map_err(|_| "NVML init missing")?;
+            let rc = init();
+            if rc != 0 {
+                crate::diag::log(&format!("gpu: nvmlInit rc={rc}"));
+                return Err("NVML init failed");
             }
             let get_handle: libloading::Symbol<
                 unsafe extern "C" fn(u32, *mut NvmlDevice) -> NvmlReturn,
-            > = lib.get(b"nvmlDeviceGetHandleByIndex_v2\0").ok()?;
-            let mut device: NvmlDevice = core::ptr::null_mut();
-            if get_handle(0, &mut device) != 0 || device.is_null() {
-                return None;
+            > = lib
+                .get(b"nvmlDeviceGetHandleByIndex_v2\0")
+                .or_else(|_| lib.get(b"nvmlDeviceGetHandleByIndex\0"))
+                .map_err(|_| "NVML device API missing")?;
+            let get_name = lib
+                .get::<unsafe extern "C" fn(NvmlDevice, *mut u8, u32) -> NvmlReturn>(
+                    b"nvmlDeviceGetName\0",
+                )
+                .map(|s| *s)
+                .ok();
+            let mut devices = Vec::new();
+            for index in 0..8 {
+                let mut device: NvmlDevice = core::ptr::null_mut();
+                let rc = get_handle(index, &mut device);
+                if rc != 0 || device.is_null() {
+                    if index == 0 {
+                        crate::diag::log(&format!("gpu: nvmlDeviceGetHandleByIndex rc={rc}"));
+                    }
+                    break;
+                }
+                let mut name = String::new();
+                if let Some(get_name) = get_name {
+                    let mut buf = [0u8; 96];
+                    if get_name(device, buf.as_mut_ptr(), buf.len() as u32) == 0 {
+                        name = String::from_utf8_lossy(&buf)
+                            .trim_end_matches('\0')
+                            .trim()
+                            .to_owned();
+                    }
+                }
+                crate::diag::log(&format!("gpu: NVML device {index} '{name}'"));
+                devices.push((device, name));
+            }
+            if devices.is_empty() {
+                return Err("no NVML device");
             }
             let get_temperature = *lib
                 .get::<unsafe extern "C" fn(NvmlDevice, u32, *mut u32) -> NvmlReturn>(
                     b"nvmlDeviceGetTemperature\0",
                 )
-                .ok()?;
+                .map_err(|_| "NVML temp API missing")?;
             let get_utilization = *lib
                 .get::<unsafe extern "C" fn(NvmlDevice, *mut NvmlUtilization) -> NvmlReturn>(
                     b"nvmlDeviceGetUtilizationRates\0",
                 )
-                .ok()?;
-            Some(Self {
+                .map_err(|_| "NVML util API missing")?;
+            Ok(Self {
                 _lib: lib,
-                device,
+                devices,
                 get_temperature,
                 get_utilization,
             })
         }
     }
 
+    fn device_for(&self, adapter_name: &str) -> NvmlDevice {
+        // DXGI and NVML names differ slightly ("NVIDIA GeForce GTX 750 Ti"
+        // vs "GeForce GTX 750 Ti"); match on the model part, else first.
+        let model = adapter_name
+            .trim_start_matches("NVIDIA ")
+            .trim()
+            .to_lowercase();
+        for (device, name) in &self.devices {
+            if !name.is_empty() && name.to_lowercase().contains(&model) {
+                return *device;
+            }
+        }
+        self.devices[0].0
+    }
+
     fn temperature(&self) -> Option<f32> {
+        self.temperature_for("")
+    }
+
+    fn temperature_for(&self, adapter_name: &str) -> Option<f32> {
         let mut temp: u32 = 0;
         // Sensor type 0 = NVML_TEMPERATURE_GPU.
-        let rc = unsafe { (self.get_temperature)(self.device, 0, &mut temp) };
-        (rc == 0).then_some(temp as f32)
+        let rc = unsafe { (self.get_temperature)(self.device_for(adapter_name), 0, &mut temp) };
+        if rc != 0 {
+            crate::diag::log(&format!("gpu: nvmlDeviceGetTemperature rc={rc}"));
+            return None;
+        }
+        Some(temp as f32)
     }
 
     fn utilization(&self) -> Option<f32> {
         let mut util = NvmlUtilization { gpu: 0, memory: 0 };
-        let rc = unsafe { (self.get_utilization)(self.device, &mut util) };
+        let rc = unsafe { (self.get_utilization)(self.devices[0].0, &mut util) };
         (rc == 0).then_some((util.gpu as f32).clamp(0.0, 100.0))
     }
 }
@@ -153,7 +452,7 @@ impl PdhGpuLoad {
         })
     }
 
-    fn read(&mut self) -> Option<f32> {
+    fn read(&mut self, luid: Option<(u32, i32)>) -> Option<f32> {
         use windows::Win32::System::Performance::{
             PdhCollectQueryData, PdhGetFormattedCounterArrayW, PDH_FMT_COUNTERVALUE_ITEM_W,
             PDH_FMT_DOUBLE,
@@ -198,8 +497,437 @@ impl PdhGpuLoad {
                 buf.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W,
                 count as usize,
             );
-            let total: f64 = items.iter().map(|i| i.FmtValue.Anonymous.doubleValue).sum();
+            // Instance names look like
+            // pid_1234_luid_0x00000000_0x0000ABCD_phys_0_eng_0_engtype_3D;
+            // sum only the selected adapter's engines so an iGPU + dGPU
+            // machine shows the chosen card, not both added together.
+            let wanted =
+                luid.map(|(low, high)| format!("luid_0x{:08x}_0x{:08x}", high as u32, low));
+            let mut matched = 0usize;
+            let mut total = 0f64;
+            let mut fallback = 0f64;
+            for item in items {
+                let value = item.FmtValue.Anonymous.doubleValue;
+                fallback += value;
+                if let Some(wanted) = &wanted {
+                    let name = item.szName.to_string().unwrap_or_default().to_lowercase();
+                    if name.contains(wanted.as_str()) {
+                        matched += 1;
+                        total += value;
+                    }
+                }
+            }
+            if wanted.is_some() && matched == 0 {
+                crate::diag::log("gpu: PDH no instances for selected adapter LUID, using total");
+                total = fallback;
+            } else if wanted.is_none() {
+                total = fallback;
+            }
             Some((total as f32).clamp(0.0, 100.0))
+        }
+    }
+}
+
+// ----------------------------------------------------------------- ADL ---
+// AMD Display Library (atiadlxx.dll, shipped with the AMD driver; covers
+// discrete Radeon and APU integrated graphics). Temperature via
+// Overdrive6, then OverdriveN, then Overdrive5 — whichever the hardware
+// generation supports. Activity via Overdrive5 as PDH fallback.
+// Implemented from the public ADL SDK signatures; not yet verified on
+// AMD hardware (none available here), failures log and show N/A.
+
+type AdlContext = *mut core::ffi::c_void;
+type AdlMalloc = unsafe extern "C" fn(i32) -> *mut core::ffi::c_void;
+
+unsafe extern "C" fn adl_malloc(size: i32) -> *mut core::ffi::c_void {
+    if size <= 0 {
+        return core::ptr::null_mut();
+    }
+    let layout = std::alloc::Layout::from_size_align(size as usize, 8)
+        .unwrap_or_else(|_| std::alloc::Layout::new::<u8>());
+    // Intentionally leaked: ADL frees through its own callback pair only
+    // in some versions; allocations are few and small.
+    unsafe { std::alloc::alloc_zeroed(layout) as *mut core::ffi::c_void }
+}
+
+/// Public ADL AdapterInfo layout (adl_structures.h).
+#[repr(C)]
+struct AdlAdapterInfo {
+    i_size: i32,
+    i_adapter_index: i32,
+    str_udid: [u8; 256],
+    i_bus_number: i32,
+    i_device_number: i32,
+    i_function_number: i32,
+    i_vendor_id: i32,
+    str_adapter_name: [u8; 256],
+    str_display_name: [u8; 256],
+    i_present: i32,
+    i_exist: i32,
+    str_driver_path: [u8; 256],
+    str_driver_path_ext: [u8; 256],
+    str_pnp_string: [u8; 256],
+    i_os_display_index: i32,
+}
+
+#[repr(C)]
+struct AdlTemperature {
+    i_size: i32,
+    i_temperature: i32, // millidegrees Celsius
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct AdlPmActivity {
+    i_size: i32,
+    i_engine_clock: i32,
+    i_memory_clock: i32,
+    i_vddc: i32,
+    i_activity_percent: i32,
+    i_current_performance_level: i32,
+    i_current_bus_speed: i32,
+    i_current_bus_lanes: i32,
+    i_maximum_bus_lanes: i32,
+    i_reserved: i32,
+}
+
+struct Adl {
+    _lib: libloading::Library,
+    context: AdlContext,
+    /// (adapter index, name) for present AMD adapters.
+    adapters: Vec<(i32, String)>,
+    overdrive6_temp: Option<unsafe extern "C" fn(AdlContext, i32, *mut i32) -> i32>,
+    overdrive_n_temp: Option<unsafe extern "C" fn(AdlContext, i32, i32, *mut i32) -> i32>,
+    overdrive5_temp: Option<unsafe extern "C" fn(i32, i32, *mut AdlTemperature) -> i32>,
+    overdrive5_activity: Option<unsafe extern "C" fn(i32, *mut AdlPmActivity) -> i32>,
+    destroy: Option<unsafe extern "C" fn(AdlContext) -> i32>,
+}
+
+// Only used from the single sensor thread.
+unsafe impl Send for Adl {}
+
+impl Adl {
+    fn load() -> Result<Self, &'static str> {
+        unsafe {
+            let mut lib = None;
+            for name in ["atiadlxx.dll", "atiadlxy.dll"] {
+                if let Ok(l) = libloading::Library::new(name) {
+                    lib = Some(l);
+                    break;
+                }
+            }
+            let lib = lib.ok_or("atiadlxx.dll not found")?;
+            let create: libloading::Symbol<
+                unsafe extern "C" fn(AdlMalloc, i32, *mut AdlContext) -> i32,
+            > = lib
+                .get(b"ADL2_Main_Control_Create\0")
+                .map_err(|_| "ADL init missing")?;
+            let mut context: AdlContext = core::ptr::null_mut();
+            let rc = create(adl_malloc, 1, &mut context);
+            if rc != 0 || context.is_null() {
+                crate::diag::log(&format!("gpu: ADL2_Main_Control_Create rc={rc}"));
+                return Err("ADL init failed");
+            }
+            let number: libloading::Symbol<unsafe extern "C" fn(AdlContext, *mut i32) -> i32> = lib
+                .get(b"ADL2_Adapter_NumberOfAdapters_Get\0")
+                .map_err(|_| "ADL adapter API missing")?;
+            let mut count: i32 = 0;
+            if number(context, &mut count) != 0 || count <= 0 {
+                return Err("no ADL adapter");
+            }
+            let info_get: libloading::Symbol<
+                unsafe extern "C" fn(AdlContext, *mut AdlAdapterInfo, i32) -> i32,
+            > = lib
+                .get(b"ADL2_Adapter_AdapterInfo_Get\0")
+                .map_err(|_| "ADL adapter API missing")?;
+            let mut infos: Vec<AdlAdapterInfo> =
+                (0..count).map(|_| core::mem::zeroed()).collect();
+            for info in &mut infos {
+                info.i_size = core::mem::size_of::<AdlAdapterInfo>() as i32;
+            }
+            let rc = info_get(
+                context,
+                infos.as_mut_ptr(),
+                (core::mem::size_of::<AdlAdapterInfo>() * count as usize) as i32,
+            );
+            let mut adapters = Vec::new();
+            if rc == 0 {
+                for info in &infos {
+                    if info.i_exist == 0 {
+                        continue;
+                    }
+                    let name = String::from_utf8_lossy(&info.str_adapter_name)
+                        .trim_end_matches('\0')
+                        .trim()
+                        .to_owned();
+                    crate::diag::log(&format!(
+                        "gpu: ADL adapter {} '{name}' present={}",
+                        info.i_adapter_index, info.i_present
+                    ));
+                    adapters.push((info.i_adapter_index, name));
+                }
+            } else {
+                crate::diag::log(&format!("gpu: ADL2_Adapter_AdapterInfo_Get rc={rc}"));
+                adapters = (0..count).map(|i| (i, String::new())).collect();
+            }
+            if adapters.is_empty() {
+                return Err("no ADL adapter");
+            }
+            Ok(Self {
+                overdrive6_temp: lib
+                    .get(b"ADL2_Overdrive6_Temperature_Get\0")
+                    .map(|s| *s)
+                    .ok(),
+                overdrive_n_temp: lib
+                    .get(b"ADL2_OverdriveN_Temperature_Get\0")
+                    .map(|s| *s)
+                    .ok(),
+                overdrive5_temp: lib
+                    .get(b"ADL_Overdrive5_Temperature_Get\0")
+                    .map(|s| *s)
+                    .ok(),
+                overdrive5_activity: lib
+                    .get(b"ADL_Overdrive5_CurrentActivity_Get\0")
+                    .map(|s| *s)
+                    .ok(),
+                destroy: lib.get(b"ADL2_Main_Control_Destroy\0").map(|s| *s).ok(),
+                _lib: lib,
+                context,
+                adapters,
+            })
+        }
+    }
+
+    fn index_for(&self, adapter_name: &str) -> i32 {
+        let wanted = adapter_name.to_lowercase();
+        for (index, name) in &self.adapters {
+            if !name.is_empty()
+                && (wanted.contains(&name.to_lowercase()) || name.to_lowercase().contains(&wanted))
+            {
+                return *index;
+            }
+        }
+        self.adapters[0].0
+    }
+
+    fn temperature_for(&mut self, adapter_name: &str) -> Option<f32> {
+        let index = self.index_for(adapter_name);
+        unsafe {
+            if let Some(f) = self.overdrive6_temp {
+                let mut milli: i32 = 0;
+                let rc = f(self.context, index, &mut milli);
+                if rc == 0 && milli > 0 {
+                    return Some(milli as f32 / 1000.0);
+                }
+                crate::diag::log(&format!("gpu: ADL Overdrive6 temp rc={rc}"));
+            }
+            if let Some(f) = self.overdrive_n_temp {
+                // Sensor type 1 = edge temperature.
+                let mut milli: i32 = 0;
+                let rc = f(self.context, index, 1, &mut milli);
+                if rc == 0 && milli > 0 {
+                    return Some(milli as f32 / 1000.0);
+                }
+                crate::diag::log(&format!("gpu: ADL OverdriveN temp rc={rc}"));
+            }
+            if let Some(f) = self.overdrive5_temp {
+                let mut temp = AdlTemperature {
+                    i_size: core::mem::size_of::<AdlTemperature>() as i32,
+                    i_temperature: 0,
+                };
+                let rc = f(index, 0, &mut temp);
+                if rc == 0 && temp.i_temperature > 0 {
+                    return Some(temp.i_temperature as f32 / 1000.0);
+                }
+                crate::diag::log(&format!("gpu: ADL Overdrive5 temp rc={rc}"));
+            }
+        }
+        None
+    }
+
+    fn activity(&mut self) -> Option<f32> {
+        let f = self.overdrive5_activity?;
+        let index = self.adapters[0].0;
+        let mut activity = AdlPmActivity {
+            i_size: core::mem::size_of::<AdlPmActivity>() as i32,
+            ..Default::default()
+        };
+        let rc = unsafe { f(index, &mut activity) };
+        (rc == 0).then_some((activity.i_activity_percent as f32).clamp(0.0, 100.0))
+    }
+}
+
+impl Drop for Adl {
+    fn drop(&mut self) {
+        if let Some(destroy) = self.destroy {
+            unsafe { destroy(self.context) };
+        }
+    }
+}
+
+// ---------------------------------------------------------------- IGCL ---
+// Intel Graphics Control Library (ControlLib.dll, shipped with Intel
+// graphics drivers; integrated and Arc). Temperature via the enumerated
+// temperature sensors. Struct layouts follow igcl_api.h; unverified on
+// Intel hardware here — any failure logs and shows N/A, load still works
+// via PDH.
+
+type CtlHandle = *mut core::ffi::c_void;
+
+#[repr(C)]
+struct CtlVersionInfo {
+    major: u16,
+    minor: u16,
+}
+
+#[repr(C)]
+struct CtlInitArgs {
+    size: u32,
+    version: u8,
+    app_version: CtlVersionInfo,
+    flags: u32,
+}
+
+#[repr(C)]
+struct CtlTempProperties {
+    size: u32,
+    version: u8,
+    sensor_type: u32, // 0 = global, 1 = GPU, 2 = memory
+    max_temperature: f64,
+}
+
+struct Igcl {
+    _lib: libloading::Library,
+    api: CtlHandle,
+    devices: Vec<CtlHandle>,
+    enum_temp_sensors: unsafe extern "C" fn(CtlHandle, *mut u32, *mut CtlHandle) -> i32,
+    temp_properties: Option<unsafe extern "C" fn(CtlHandle, *mut CtlTempProperties) -> i32>,
+    temp_state: unsafe extern "C" fn(CtlHandle, *mut f64) -> i32,
+    close: Option<unsafe extern "C" fn(CtlHandle) -> i32>,
+}
+
+unsafe impl Send for Igcl {}
+
+impl Igcl {
+    fn load() -> Result<Self, &'static str> {
+        unsafe {
+            let mut lib = None;
+            let mut candidates = vec![std::path::PathBuf::from("ControlLib.dll")];
+            if let Some(root) = std::env::var_os("SystemRoot") {
+                candidates.push(
+                    std::path::PathBuf::from(root)
+                        .join("System32")
+                        .join("ControlLib.dll"),
+                );
+            }
+            for path in candidates {
+                if let Ok(l) = libloading::Library::new(&path) {
+                    crate::diag::log(&format!("gpu: IGCL loaded from {}", path.display()));
+                    lib = Some(l);
+                    break;
+                }
+            }
+            let lib = lib.ok_or("ControlLib.dll not found")?;
+            let init: libloading::Symbol<
+                unsafe extern "C" fn(*mut CtlInitArgs, *mut CtlHandle) -> i32,
+            > = lib.get(b"ctlInit\0").map_err(|_| "IGCL init missing")?;
+            // CTL_INIT_FLAG_USE_LEVEL_ZERO = 1: required for telemetry.
+            let mut args = CtlInitArgs {
+                size: core::mem::size_of::<CtlInitArgs>() as u32,
+                version: 0,
+                app_version: CtlVersionInfo { major: 1, minor: 0 },
+                flags: 1,
+            };
+            let mut api: CtlHandle = core::ptr::null_mut();
+            let rc = init(&mut args, &mut api);
+            if rc != 0 || api.is_null() {
+                crate::diag::log(&format!("gpu: ctlInit rc={rc}"));
+                return Err("IGCL init failed");
+            }
+            let enumerate: libloading::Symbol<
+                unsafe extern "C" fn(CtlHandle, *mut u32, *mut CtlHandle) -> i32,
+            > = lib
+                .get(b"ctlEnumerateDevices\0")
+                .map_err(|_| "IGCL enumerate missing")?;
+            let mut count: u32 = 0;
+            if enumerate(api, &mut count, core::ptr::null_mut()) != 0 || count == 0 {
+                return Err("no IGCL device");
+            }
+            let mut devices = vec![core::ptr::null_mut(); count as usize];
+            if enumerate(api, &mut count, devices.as_mut_ptr()) != 0 {
+                return Err("no IGCL device");
+            }
+            devices.retain(|d| !d.is_null());
+            if devices.is_empty() {
+                return Err("no IGCL device");
+            }
+            crate::diag::log(&format!("gpu: IGCL {} device(s)", devices.len()));
+            Ok(Self {
+                enum_temp_sensors: *lib
+                    .get(b"ctlEnumTemperatureSensors\0")
+                    .map_err(|_| "IGCL temp API missing")?,
+                temp_properties: lib.get(b"ctlTemperatureGetProperties\0").map(|s| *s).ok(),
+                temp_state: *lib
+                    .get(b"ctlTemperatureGetState\0")
+                    .map_err(|_| "IGCL temp API missing")?,
+                close: lib.get(b"ctlClose\0").map(|s| *s).ok(),
+                _lib: lib,
+                api,
+                devices,
+            })
+        }
+    }
+
+    fn temperature(&mut self) -> Option<f32> {
+        // First device/sensor reporting a plausible GPU temperature.
+        // (Matching IGCL devices to DXGI names needs the full adapter
+        // properties struct; with one Intel adapter — the common iGPU
+        // case — order matching is exact.)
+        unsafe {
+            for device in &self.devices {
+                let mut count: u32 = 0;
+                if (self.enum_temp_sensors)(*device, &mut count, core::ptr::null_mut()) != 0
+                    || count == 0
+                {
+                    continue;
+                }
+                let mut sensors = vec![core::ptr::null_mut(); count as usize];
+                if (self.enum_temp_sensors)(*device, &mut count, sensors.as_mut_ptr()) != 0 {
+                    continue;
+                }
+                for sensor in sensors {
+                    if sensor.is_null() {
+                        continue;
+                    }
+                    if let Some(props_fn) = self.temp_properties {
+                        let mut props = CtlTempProperties {
+                            size: core::mem::size_of::<CtlTempProperties>() as u32,
+                            version: 0,
+                            sensor_type: 0,
+                            max_temperature: 0.0,
+                        };
+                        // Prefer GPU/global sensors over memory sensors.
+                        if props_fn(sensor, &mut props) == 0 && props.sensor_type == 2 {
+                            continue;
+                        }
+                    }
+                    let mut temp: f64 = 0.0;
+                    let rc = (self.temp_state)(sensor, &mut temp);
+                    if rc == 0 && temp > 0.0 && temp <= 130.0 {
+                        return Some(temp as f32);
+                    }
+                    crate::diag::log(&format!("gpu: ctlTemperatureGetState rc={rc}"));
+                }
+            }
+        }
+        None
+    }
+}
+
+impl Drop for Igcl {
+    fn drop(&mut self) {
+        if let Some(close) = self.close {
+            unsafe { close(self.api) };
         }
     }
 }

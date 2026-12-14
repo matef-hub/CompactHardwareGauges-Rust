@@ -4,9 +4,9 @@
 //! `IA32_THERM_STATUS` / `MSR_TEMPERATURE_TARGET`, AMD SMN `Tctl`).
 //! Reading MSRs requires a kernel driver; there is no supported Win32 API.
 //! LibreHardwareMonitor solves this with the signed **PawnIO** driver, and
-//! we do the same: the installer bundles the PawnIO driver installer and
-//! offers to install it (an all-users install does so by default), so the
-//! user experience stays "install and it just works".
+//! we do the same: the installer bundles PawnIO and installs it silently
+//! (one admin prompt at install time), so the user experience stays
+//! "install and it just works".
 //!
 //! How it works here:
 //! 1. Detect the CPU vendor via CPUID (`GenuineIntel` / `AuthenticAMD`)
@@ -46,15 +46,30 @@ impl CpuTemp {
         }
     }
 
-    pub fn read(&mut self) -> Option<f32> {
+    /// Temperature plus, when unavailable, the short reason shown under
+    /// the gauge's `N/A` (full detail goes to the diagnostic log).
+    pub fn read(&mut self) -> (Option<f32>, Option<&'static str>) {
         #[cfg(windows)]
         {
             self.inner.read()
         }
         #[cfg(not(windows))]
         {
-            None
+            (None, Some("Windows only"))
         }
+    }
+}
+
+/// Whether this process runs with an elevated (administrator) token.
+/// The PawnIO device is admin-only, so this decides CPU temperature.
+pub fn is_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        win::is_elevated()
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 
@@ -140,6 +155,8 @@ mod win {
         tjmax: Option<f32>,
         next_retry: Instant,
         backoff: Duration,
+        /// Short reason for the current unavailability (gauge hint).
+        hint: Option<&'static str>,
     }
 
     impl PawnIo {
@@ -150,35 +167,42 @@ mod win {
                 tjmax: None,
                 next_retry: Instant::now(),
                 backoff: RETRY_MIN,
+                hint: None,
             }
         }
 
-        pub fn read(&mut self) -> Option<f32> {
+        pub fn read(&mut self) -> (Option<f32>, Option<&'static str>) {
             if self.handle.is_none() {
                 if Instant::now() < self.next_retry {
-                    return None;
+                    return (None, self.hint);
                 }
                 match self.open_and_load() {
-                    Some(handle) => {
+                    Ok(handle) => {
                         self.handle = Some(handle);
                         self.tjmax = None;
                         self.backoff = RETRY_MIN;
+                        self.hint = None;
+                        crate::diag::log("cpu: PawnIO device open, module loaded");
                     }
-                    None => {
+                    Err(hint) => {
+                        self.hint = Some(hint);
                         self.schedule_retry();
-                        return None;
+                        return (None, self.hint);
                     }
                 }
             }
             match self.read_temperature() {
-                Ok(temp) => temp,
+                Ok(Some(temp)) => (Some(temp), None),
+                Ok(None) => (None, Some("no valid CPU reading")),
                 Err(()) => {
                     // Transport-level failure (driver stopped, handle
                     // invalidated, ...): drop the handle and reconnect
                     // after a backoff instead of hammering every poll.
+                    crate::diag::log("cpu: PawnIO execute failed, reconnecting");
                     self.close();
+                    self.hint = Some("driver read failed");
                     self.schedule_retry();
-                    None
+                    (None, self.hint)
                 }
             }
         }
@@ -198,21 +222,51 @@ mod win {
         }
 
         /// Open the device and load the vendor module into the handle.
-        /// Returns the raw handle value on success.
-        fn open_and_load(&self) -> Option<isize> {
-            let module_path = find_module(self.vendor.module_file()?)?;
-            let module = std::fs::read(module_path).ok()?;
-            if module.is_empty() {
-                return None;
-            }
-            let handle = open_device().or_else(|| {
-                // The driver service may be installed but not started
-                // (demand-start). Best-effort start, then retry once.
-                // Needs admin rights, which we have exactly when the
-                // device open would succeed anyway.
-                start_pawnio_service();
-                open_device()
+        /// On failure returns the short hint for the gauge; the precise
+        /// error (Win32 code, paths tried) goes to the diagnostic log —
+        /// the first Windows test failed silently here, which is exactly
+        /// what this logging exists to prevent next time.
+        fn open_and_load(&self) -> Result<isize, &'static str> {
+            let Some(module_name) = self.vendor.module_file() else {
+                crate::diag::log("cpu: unknown CPU vendor, no PawnIO module");
+                return Err("unsupported CPU");
+            };
+            let Some(module_path) = find_module(module_name) else {
+                crate::diag::log(&format!(
+                    "cpu: module {module_name} not found next to exe or in pawnio\\ subfolder"
+                ));
+                return Err("sensor module missing");
+            };
+            let module = std::fs::read(&module_path).map_err(|e| {
+                crate::diag::log(&format!("cpu: cannot read {}: {e}", module_path.display()));
+                "sensor module unreadable"
             })?;
+            if module.is_empty() {
+                return Err("sensor module empty");
+            }
+            let handle = match open_device() {
+                Ok(h) => h,
+                Err(first) => {
+                    // The driver service may be installed but not started
+                    // (demand-start). Best-effort start, then retry once.
+                    start_pawnio_service();
+                    open_device().map_err(|e| {
+                        let code = e.code().0;
+                        crate::diag::log(&format!(
+                            "cpu: open PawnIO device failed win32={code} (first={}) elevated={}",
+                            first.code().0,
+                            is_elevated()
+                        ));
+                        // 5 = ERROR_ACCESS_DENIED: device is admin-only.
+                        // 2/3 = not found: driver not installed.
+                        match code {
+                            5 => "run as administrator",
+                            2 | 3 => "driver not installed",
+                            _ => "driver unavailable",
+                        }
+                    })?
+                }
+            };
             // SAFETY: handle is a live device handle; module bytes are a
             // valid input buffer for the duration of the call.
             let loaded = unsafe {
@@ -227,12 +281,17 @@ mod win {
                     None,
                 )
             };
-            if loaded.is_err() {
+            if let Err(e) = loaded {
+                crate::diag::log(&format!(
+                    "cpu: PawnIO load module {} failed win32={}",
+                    module_path.display(),
+                    e.code().0
+                ));
                 // SAFETY: closing the handle we just opened.
                 let _ = unsafe { CloseHandle(handle) };
-                return None;
+                return Err("driver module rejected");
             }
-            Some(handle.0 as isize)
+            Ok(handle.0 as isize)
         }
 
         /// Execute a module function with u64 arguments, returning the
@@ -340,7 +399,7 @@ mod win {
         }
     }
 
-    fn open_device() -> Option<HANDLE> {
+    fn open_device() -> windows::core::Result<HANDLE> {
         let path: Vec<u16> = DEVICE_PATH.encode_utf16().chain([0]).collect();
         // SAFETY: path is a valid NUL-terminated wide string.
         unsafe {
@@ -354,7 +413,33 @@ mod win {
                 None,
             )
         }
-        .ok()
+    }
+
+    /// Elevated-token check via TokenElevation (no shell32 dependency).
+    pub fn is_elevated() -> bool {
+        use windows::Win32::Security::{
+            GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        // SAFETY: standard token query; handle closed before return.
+        unsafe {
+            let mut token = HANDLE::default();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+                return false;
+            }
+            let mut elevation = TOKEN_ELEVATION::default();
+            let mut returned: u32 = 0;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                Some(&mut elevation as *mut _ as *mut c_void),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut returned,
+            )
+            .is_ok();
+            let _ = CloseHandle(token);
+            ok && elevation.TokenIsElevated != 0
+        }
     }
 
     /// Best-effort start of the PawnIO driver service; all errors ignored

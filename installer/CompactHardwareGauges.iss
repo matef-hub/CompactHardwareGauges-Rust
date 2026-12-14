@@ -19,7 +19,7 @@
 ; until the driver is installed separately.
 
 #define AppName "Compact Hardware Gauges"
-#define AppVersion "0.1.0"
+#define AppVersion "0.1.1"
 #define AppExe "CompactHardwareGauges.exe"
 #define AutostartTaskName "CompactHardwareGauges"
 
@@ -45,6 +45,9 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
 UninstallDisplayIcon={app}\{#AppExe}
+; Upgrades while the gauges are running: close the old copy first.
+CloseApplications=yes
+RestartApplications=no
 
 [Tasks]
 Name: "cpudriver"; Description: "Install the PawnIO sensor driver (reads CPU temperature; without it the CPU gauge shows N/A)"; GroupDescription: "CPU temperature:"; Check: IsAdminInstallMode
@@ -73,8 +76,15 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopico
 Filename: "{tmp}\PawnIO_setup.exe"; Parameters: "-install -silent"; \
   StatusMsg: "Installing the CPU temperature driver (PawnIO)..."; \
   Flags: runhidden waituntilterminated; Tasks: cpudriver
+// Launch via the elevated logon task in an admin install, NOT directly:
+// a postinstall launch runs as the original (non-elevated) user and CPU
+// temperature would show N/A until the next logon (first-test bug).
+// Per-user installs (or autostart unticked) launch the exe directly.
+Filename: "{sys}\schtasks.exe"; Parameters: "/run /tn ""{#AutostartTaskName}"""; \
+  Description: "Launch {#AppName}"; \
+  Flags: nowait postinstall skipifsilent runhidden; Check: CanLaunchViaTask
 Filename: "{app}\{#AppExe}"; Description: "Launch {#AppName}"; \
-  Flags: nowait postinstall skipifsilent runasoriginaluser
+  Flags: nowait postinstall skipifsilent runasoriginaluser; Check: not CanLaunchViaTask
 
 [UninstallRun]
 ; Leave the shared PawnIO driver installed (other tools may use it);
@@ -82,6 +92,11 @@ Filename: "{app}\{#AppExe}"; Description: "Launch {#AppName}"; \
 ; The autostart task/entry is removed in CurUninstallStepChanged.
 
 [Code]
+function CanLaunchViaTask: Boolean;
+begin
+  Result := IsAdminInstallMode and WizardIsTaskSelected('autostart');
+end;
+
 // Escape a string for use inside a PowerShell single-quoted literal.
 function PsQuote(const S: String): String;
 begin
