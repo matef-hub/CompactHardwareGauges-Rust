@@ -153,8 +153,23 @@ impl Gpu {
             return;
         }
         self.next_retry = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        if self.adapters.is_empty() {
-            self.adapters = enumerate_adapters();
+        // Re-enumerate every 30 s so a card plugged in (eGPU, a monitor
+        // switch that brings an iGPU back) shows up without a restart. An
+        // empty enumeration keeps the previous list.
+        let fresh = enumerate_adapters();
+        if !fresh.is_empty() {
+            let changed = fresh.len() != self.adapters.len()
+                || fresh
+                    .iter()
+                    .zip(self.adapters.iter())
+                    .any(|(a, b)| a.name != b.name || a.luid != b.luid);
+            if changed {
+                crate::diag::log(&format!(
+                    "gpu: adapter list changed: {:?}",
+                    fresh.iter().map(|a| a.name.clone()).collect::<Vec<_>>()
+                ));
+            }
+            self.adapters = fresh;
         }
         // Load only the libraries some present adapter needs; retry
         // periodically so a driver installed later starts working.
@@ -257,8 +272,9 @@ impl Gpu {
         use windows::Win32::Foundation::LUID;
         use windows::Wdk::Graphics::Direct3D::{
             D3DKMTCloseAdapter, D3DKMTOpenAdapterFromLuid, D3DKMTQueryAdapterInfo,
-            D3DKMT_ADAPTER_PERFDATA, D3DKMT_CLOSEADAPTER, D3DKMT_OPENADAPTERFROMLUID,
-            D3DKMT_QUERYADAPTERINFO, KMTQAITYPE_ADAPTERPERFDATA,
+            D3DKMT_ADAPTER_PERFDATA, D3DKMT_ADAPTER_PERFDATACAPS, D3DKMT_CLOSEADAPTER,
+            D3DKMT_OPENADAPTERFROMLUID, D3DKMT_QUERYADAPTERINFO, KMTQAITYPE_ADAPTERPERFDATA,
+            KMTQAITYPE_ADAPTERPERFDATA_CAPS,
         };
 
         let log_once = |this: &mut Self, line: String| {
@@ -289,6 +305,26 @@ impl Gpu {
                 );
                 return None;
             }
+            // This adapter's own sensor ceiling (deci-Celsius) from
+            // KMTQAITYPE_ADAPTERPERFDATA_CAPS, so a reading is judged
+            // against the card's range instead of a fixed 125 °C guess.
+            // A failed caps query keeps the fixed bound.
+            let mut caps = D3DKMT_ADAPTER_PERFDATACAPS {
+                PhysicalAdapterIndex: 0,
+                ..Default::default()
+            };
+            let mut caps_query = D3DKMT_QUERYADAPTERINFO {
+                hAdapter: open.hAdapter,
+                Type: KMTQAITYPE_ADAPTERPERFDATA_CAPS,
+                pPrivateDriverData: &mut caps as *mut _ as *mut core::ffi::c_void,
+                PrivateDriverDataSize: core::mem::size_of::<D3DKMT_ADAPTER_PERFDATACAPS>() as u32,
+            };
+            let caps_ok = D3DKMTQueryAdapterInfo(&mut caps_query).0 >= 0;
+            let ceiling = if caps_ok && caps.TemperatureMax > 0 {
+                caps.TemperatureMax as f32 / 10.0
+            } else {
+                125.0
+            };
             let mut perf = D3DKMT_ADAPTER_PERFDATA {
                 PhysicalAdapterIndex: 0,
                 ..Default::default()
@@ -316,7 +352,7 @@ impl Gpu {
             }
             let raw = perf.Temperature;
             let celsius = raw as f32 / 10.0;
-            if !(celsius > 0.0 && celsius <= 125.0) {
+            if !(celsius > 0.0 && celsius <= ceiling) {
                 log_once(
                     self,
                     format!(
@@ -384,10 +420,17 @@ impl Gpu {
         if temp.is_some() {
             return (temp, None);
         }
-        // Selected adapter's vendor path failed: try the other adapters
-        // (discrete first) before giving up, so one misdetected/virtual
-        // adapter cannot blank the gauge while a real card is present.
-        // The hint shown still names the selected adapter's library.
+        // A selected adapter that is a recognisable GPU keeps its N/A and
+        // its reason: showing another card's temperature while the menu
+        // names this one would mislabel the reading.
+        if adapter.known_vendor() {
+            return (None, hint);
+        }
+        // The selected adapter is not a recognisable GPU (virtual, basic or
+        // misreported): try the other adapters (discrete first) before
+        // giving up, so one misdetected adapter cannot blank the gauge
+        // while a real card is present. The hint shown still names the
+        // selected adapter's library.
         let mut others: Vec<AdapterInfo> = self
             .adapters
             .iter()
@@ -411,14 +454,20 @@ impl Gpu {
     pub fn load(&mut self) -> Option<f32> {
         self.ensure_vendor_libs();
         let adapter = self.selected();
+        // The vendor counters are per-device, so the load has to be read
+        // from the adapter whose temperature is on screen.
+        let adapter_name = adapter.as_ref().map(|a| a.name.clone()).unwrap_or_default();
         let mut pdh_value = None;
         #[cfg(windows)]
         if let Some(pdh) = self.pdh.as_mut() {
             pdh_value = pdh.read(adapter.as_ref().map(|a| a.luid));
         }
         let vendor_value = match adapter.as_ref().map(|a| a.effective_vendor()) {
-            Some(VENDOR_AMD) => self.adl.as_mut().and_then(|a| a.activity()),
-            Some(VENDOR_NVIDIA) => self.nvml.as_ref().and_then(|n| n.utilization()),
+            Some(VENDOR_AMD) => self.adl.as_mut().and_then(|a| a.activity_for(&adapter_name)),
+            Some(VENDOR_NVIDIA) => self
+                .nvml
+                .as_ref()
+                .and_then(|n| n.utilization_for(&adapter_name)),
             _ => None,
         };
         // PDH filtered to the wrong LUID reads a flat 0% while the card
@@ -668,10 +717,17 @@ impl Nvml {
         Some(temp as f32)
     }
 
-    fn utilization(&self) -> Option<f32> {
+    fn utilization_for(&self, adapter_name: &str) -> Option<f32> {
+        // Same device the temperature is read from. Reading devices[0]
+        // unconditionally paired one card's temperature with another
+        // card's load on multi-GPU machines.
         let mut util = NvmlUtilization { gpu: 0, memory: 0 };
-        let rc = unsafe { (self.get_utilization)(self.devices[0].0, &mut util) };
-        (rc == 0).then_some((util.gpu as f32).clamp(0.0, 100.0))
+        let rc = unsafe { (self.get_utilization)(self.device_for(adapter_name), &mut util) };
+        if rc != 0 {
+            crate::diag::log(&format!("gpu: nvmlDeviceGetUtilizationRates rc={rc}"));
+            return None;
+        }
+        Some((util.gpu as f32).clamp(0.0, 100.0))
     }
 }
 
@@ -806,9 +862,16 @@ impl PdhGpuLoad {
                 ));
             }
             if luid.is_some() && matched == 0 {
-                crate::diag::log("gpu: PDH no instances for selected adapter LUID, using total");
-                total = fallback;
+                // No PDH instances for the selected adapter: summing the
+                // other adapters here would report a different card's load
+                // as this card's. Report nothing and let the vendor counter
+                // or N/A decide instead.
+                crate::diag::log(
+                    "gpu: PDH has no instances for the selected adapter LUID; not summing other adapters",
+                );
+                return None;
             } else if luid.is_none() {
+                // No adapter selected at all: the total is the only reading.
                 total = fallback;
             }
             Some((total as f32).clamp(0.0, 100.0))
@@ -827,15 +890,45 @@ impl PdhGpuLoad {
 type AdlContext = *mut core::ffi::c_void;
 type AdlMalloc = unsafe extern "C" fn(i32) -> *mut core::ffi::c_void;
 
+/// The CRT's own `malloc`, resolved once. ADL allocates through this
+/// callback and releases the block with its CRT `free`, so the memory has
+/// to come from a CRT heap: Rust's global allocator is not the CRT heap,
+/// and a CRT `free` on a Rust allocation is undefined behaviour (which is
+/// what the previous `alloc_zeroed` callback did). The ADL SDK sample
+/// hands ADL plain `malloc` for exactly this reason.
+type CrtMalloc = unsafe extern "C" fn(usize) -> *mut core::ffi::c_void;
+
+fn crt_malloc_fn() -> Option<CrtMalloc> {
+    static MALLOC: std::sync::OnceLock<Option<CrtMalloc>> = std::sync::OnceLock::new();
+    *MALLOC.get_or_init(|| {
+        for dll in ["ucrtbase.dll", "msvcrt.dll"] {
+            // SAFETY: loading the process-wide C runtime and taking its
+            // malloc symbol; the library stays loaded for the process
+            // lifetime because ADL may free this memory at any time.
+            if let Ok(lib) = unsafe { libloading::Library::new(dll) } {
+                if let Ok(f) = unsafe { lib.get::<CrtMalloc>(b"malloc\0") } {
+                    let f = *f;
+                    std::mem::forget(lib);
+                    crate::diag::log(&format!("gpu: ADL allocator uses {dll}!malloc"));
+                    return Some(f);
+                }
+            }
+        }
+        crate::diag::log("gpu: no CRT malloc found; ADL will not be used");
+        None
+    })
+}
+
 unsafe extern "C" fn adl_malloc(size: i32) -> *mut core::ffi::c_void {
     if size <= 0 {
         return core::ptr::null_mut();
     }
-    let layout = std::alloc::Layout::from_size_align(size as usize, 8)
-        .unwrap_or_else(|_| std::alloc::Layout::new::<u8>());
-    // Intentionally leaked: ADL frees through its own callback pair only
-    // in some versions; allocations are few and small.
-    unsafe { std::alloc::alloc_zeroed(layout) as *mut core::ffi::c_void }
+    match crt_malloc_fn() {
+        Some(f) => unsafe { f(size as usize) },
+        // No CRT to borrow: hand ADL a null pointer so its init fails with
+        // a logged reason instead of memory it cannot legally free.
+        None => core::ptr::null_mut(),
+    }
 }
 
 /// Public ADL AdapterInfo layout (adl_structures.h).
@@ -1033,9 +1126,10 @@ impl Adl {
         None
     }
 
-    fn activity(&mut self) -> Option<f32> {
+    fn activity_for(&mut self, adapter_name: &str) -> Option<f32> {
         let f = self.overdrive5_activity?;
-        let index = self.adapters[0].0;
+        // Same adapter index the temperature uses, not adapters[0].
+        let index = self.index_for(adapter_name);
         let mut activity = AdlPmActivity {
             i_size: core::mem::size_of::<AdlPmActivity>() as i32,
             ..Default::default()
@@ -1218,4 +1312,4 @@ impl Drop for Igcl {
             unsafe { close(self.api) };
         }
     }
-}
+            }
