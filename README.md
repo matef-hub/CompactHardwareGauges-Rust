@@ -49,7 +49,7 @@ with the app and the one driver CPU temperature needs already inside it.
 | --- | --- |
 | **CPU temperature** | Hottest package/core, read through the bundled PawnIO driver (Intel package/core MSRs, AMD SMN Tctl) |
 | **CPU load** | Total CPU load from Win32 `GetSystemTimes` |
-| **GPU temperature** | GPU core temperature from the vendor driver library: NVIDIA NVML, AMD ADL (discrete + APU integrated), Intel IGCL (integrated + Arc) |
+| **GPU temperature** | GPU core temperature from the vendor driver library: NVIDIA NVML, AMD ADL (discrete + APU integrated), Intel IGCL (integrated + Arc); if the vendor library is missing (e.g. an Intel iGPU driver without `ControlLib.dll`), falls back to the vendor-neutral WDDM perfdata query (D3DKMT, WDDM 2.4+) |
 | **Any graphics card** | Adapters enumerated via DXGI, integrated included; discrete preferred by default, specific card selectable in the right-click menu; load filtered to the selected adapter |
 | **GPU load** | 3D engine load from Windows performance counters (PDH `GPU Engine`, vendor-neutral, per-adapter), vendor utilization/activity as fallback |
 | **Colours** | CPU cyan `99,209,229`, GPU green `154,214,75` |
@@ -57,9 +57,9 @@ with the app and the one driver CPU temperature needs already inside it.
 | **Dial** | 116 px, 20–100 °C over a 254° sweep starting at 143°, main scale marks at 20/40/60/80/100, load arc along the bottom |
 | **Refresh** | Every 3 seconds |
 | **Missing readings** | Shown as `N/A` with the reason under it; details in `%LOCALAPPDATA%\CompactHardwareGauges\diagnostics.log`. Values are never faked |
-| **Window** | Borderless, transparent, draggable anywhere, always-on-top by default, no taskbar button |
-| **Remembers** | Window position, size, gap, gauge order, selected GPU and always-on-top, in `%APPDATA%\CompactHardwareGauges\config.txt` |
-| **Right-click** | Gauge size (slider/presets, or mouse wheel), gap between gauges, CPU/GPU order, graphics-card selection, always-on-top, restart as administrator, diagnostics log, exit |
+| **Windows** | Each gauge is its own borderless, transparent window — drag CPU and GPU separately anywhere, always-on-top by default, no taskbar button |
+| **Remembers** | Each gauge's own position and size, selected GPU and always-on-top, in `%APPDATA%\CompactHardwareGauges\config.txt` |
+| **Right-click** | Fixed-size options menu (never scales with the gauge): that gauge's size (slider/presets, or mouse wheel), graphics-card selection, always-on-top, reset positions side by side, restart as administrator, diagnostics log, exit |
 
 ## Install
 

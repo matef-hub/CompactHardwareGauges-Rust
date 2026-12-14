@@ -1,11 +1,12 @@
 //! Compact Hardware Gauges — standalone Rust edition.
 //!
-//! One borderless, transparent, always-on-top, draggable window holding
-//! the CPU and GPU gauges side by side, matching the Rainmeter original.
-//! Right-click for options: gauge size, gap between the gauges, order
-//! (CPU/GPU first), always-on-top, restart as administrator (needed for
-//! CPU temperature), diagnostics log. Mouse wheel over the gauges also
-//! resizes. Position and settings are remembered between runs.
+//! Two independent borderless, transparent, always-on-top windows —
+//! one per gauge (CPU in the root viewport, GPU in a child viewport) —
+//! so each can be dragged anywhere on the desktop and remembers its
+//! own position and size, like the two separate Rainmeter skins.
+//! Right-click either gauge for its options menu, which is a separate
+//! fixed-size window: its size and fonts never change with gauge
+//! scale. Mouse wheel over a gauge resizes that gauge only.
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -14,23 +15,330 @@ mod diag;
 mod gauge;
 mod sensors;
 
-use eframe::egui::{self, Rect, Vec2, ViewportBuilder, ViewportCommand, WindowLevel};
+use eframe::egui::{
+    self, FontId, Pos2, Rect, TextStyle, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
+    WindowLevel,
+};
 use sensors::Reading;
 use std::sync::mpsc::{channel, Receiver};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GaugeKind {
+    Cpu,
+    Gpu,
+}
+
+impl GaugeKind {
+    fn title(self) -> &'static str {
+        match self {
+            GaugeKind::Cpu => "CPU gauge",
+            GaugeKind::Gpu => "GPU gauge",
+        }
+    }
+}
+
+struct MenuState {
+    kind: GaugeKind,
+    /// Screen position where the menu window opens (the right-click).
+    pos: Pos2,
+    /// Frames since opening; focus-loss only closes it after a grace
+    /// period so the opening click cannot instantly dismiss it.
+    age_frames: u32,
+}
+
+/// Fixed menu window size in points — deliberately independent of
+/// gauge scale (Mohamed's screenshot showed the old in-window menu
+/// growing/shrinking with the gauge).
+const MENU_SIZE: Vec2 = Vec2::new(252.0, 430.0);
 
 struct App {
     rx: Receiver<Reading>,
     reading: Reading,
     cfg: config::Config,
     selected_gpu: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-    /// Last window size sent to the viewport, to avoid command spam.
-    sent_size: Vec2,
+    /// Last window sizes sent to the viewports, to avoid command spam.
+    sent_cpu_size: Vec2,
+    sent_gpu_size: Vec2,
+    menu: Option<MenuState>,
+    /// True once the GPU window has been placed (saved position, or
+    /// beside the CPU gauge on first run).
+    gpu_placed: bool,
+}
+
+fn gpu_viewport_id() -> ViewportId {
+    ViewportId::from_hash_of("gpu-gauge")
+}
+
+fn menu_viewport_id() -> ViewportId {
+    ViewportId::from_hash_of("gauge-menu")
 }
 
 impl App {
-    fn window_size(&self) -> Vec2 {
-        let dial = gauge::GAUGE_SIZE * self.cfg.scale;
-        Vec2::new(dial * 2.0 + self.cfg.gap * self.cfg.scale, dial)
+    fn scale(&self, kind: GaugeKind) -> f32 {
+        match kind {
+            GaugeKind::Cpu => self.cfg.cpu_scale,
+            GaugeKind::Gpu => self.cfg.gpu_scale,
+        }
+    }
+
+    fn set_scale(&mut self, kind: GaugeKind, scale: f32) {
+        match kind {
+            GaugeKind::Cpu => self.cfg.cpu_scale = scale.clamp(0.6, 2.5),
+            GaugeKind::Gpu => self.cfg.gpu_scale = scale.clamp(0.6, 2.5),
+        }
+        config::save(&self.cfg);
+    }
+
+    fn dial(&self, kind: GaugeKind) -> f32 {
+        gauge::GAUGE_SIZE * self.scale(kind)
+    }
+
+    /// Draw one gauge window (root viewport for CPU, child for GPU).
+    fn draw_gauge(&mut self, ctx: &egui::Context, kind: GaugeKind) {
+        // Sensor thread polls every 3 s; wake up to repaint then.
+        ctx.request_repaint_after(std::time::Duration::from_secs(3));
+
+        let dial = self.dial(kind);
+        let size = Vec2::splat(dial);
+        let sent = match kind {
+            GaugeKind::Cpu => &mut self.sent_cpu_size,
+            GaugeKind::Gpu => &mut self.sent_gpu_size,
+        };
+        if (size - *sent).length() > 0.5 {
+            *sent = size;
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        }
+
+        let reading = self.reading.clone();
+        let response = egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                let rect = Rect::from_min_size(ui.max_rect().min, Vec2::splat(dial));
+                let painter = ui.painter();
+                match kind {
+                    GaugeKind::Cpu => gauge::paint(
+                        painter,
+                        rect,
+                        &gauge::CPU,
+                        reading.cpu_temp,
+                        reading.cpu_load,
+                        reading.cpu_hint,
+                    ),
+                    GaugeKind::Gpu => gauge::paint(
+                        painter,
+                        rect,
+                        &gauge::GPU,
+                        reading.gpu_temp,
+                        reading.gpu_load,
+                        reading.gpu_hint,
+                    ),
+                }
+                ui.interact(rect, ui.id().with("drag"), egui::Sense::click_and_drag())
+            })
+            .inner;
+
+        // Drag anywhere on the gauge to move its own window.
+        if response.drag_started() {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+
+        // Mouse wheel over a gauge resizes that gauge only.
+        if response.hovered() {
+            let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
+            if scroll.abs() > 0.5 {
+                let factor = if scroll > 0.0 { 1.05 } else { 1.0 / 1.05 };
+                let scale = self.scale(kind) * factor;
+                self.set_scale(kind, scale);
+            }
+        }
+
+        // Right-click opens the fixed-size options menu window at the
+        // pointer's screen position.
+        if response.secondary_clicked() {
+            if let (Some(pointer), Some(outer)) = (
+                ctx.input(|i| i.pointer.hover_pos()),
+                ctx.input(|i| i.viewport().outer_rect),
+            ) {
+                self.menu = Some(MenuState {
+                    kind,
+                    pos: outer.min + pointer.to_vec2(),
+                    age_frames: 0,
+                });
+            }
+        }
+
+        // Remember this gauge's position whenever it settles somewhere
+        // new (each window independently).
+        if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
+            let (saved_x, saved_y) = match kind {
+                GaugeKind::Cpu => (&mut self.cfg.cpu_x, &mut self.cfg.cpu_y),
+                GaugeKind::Gpu => (&mut self.cfg.gpu_x, &mut self.cfg.gpu_y),
+            };
+            if *saved_x != Some(outer.min.x) || *saved_y != Some(outer.min.y) {
+                *saved_x = Some(outer.min.x);
+                *saved_y = Some(outer.min.y);
+                config::save(&self.cfg);
+            }
+        }
+    }
+
+    /// The options menu: its own viewport with a fixed size and fixed
+    /// font sizes, so gauge scale can never change how big it is.
+    fn draw_menu(&mut self, ctx: &egui::Context, kind: GaugeKind) {
+        let mut close = false;
+        if let Some(menu) = &mut self.menu {
+            menu.age_frames += 1;
+            if menu.age_frames > 10
+                && ctx.input(|i| i.viewport().focused) == Some(false)
+            {
+                close = true;
+            }
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            close = true;
+        }
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            // Pin every text style: menu typography is constant at any
+            // gauge scale and any OS zoom the app itself might apply.
+            let style = ui.style_mut();
+            style.text_styles.insert(
+                TextStyle::Heading,
+                FontId::proportional(15.0),
+            );
+            style
+                .text_styles
+                .insert(TextStyle::Body, FontId::proportional(13.0));
+            style
+                .text_styles
+                .insert(TextStyle::Button, FontId::proportional(13.0));
+            style
+                .text_styles
+                .insert(TextStyle::Small, FontId::proportional(11.0));
+
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.heading(kind.title());
+                ui.separator();
+                ui.label("Gauge size");
+                let mut scale = self.scale(kind);
+                if ui
+                    .add(egui::Slider::new(&mut scale, 0.6..=2.5).show_value(false))
+                    .changed()
+                {
+                    self.set_scale(kind, scale);
+                }
+                ui.horizontal(|ui| {
+                    for (label, value) in
+                        [("Small", 0.8), ("Normal", 1.0), ("Large", 1.3), ("XL", 1.6)]
+                    {
+                        if ui.button(label).clicked() {
+                            self.set_scale(kind, value);
+                        }
+                    }
+                });
+                ui.separator();
+                if kind == GaugeKind::Gpu {
+                    if let Some(name) = &self.reading.gpu_name {
+                        ui.label(format!("GPU: {name}"));
+                    }
+                    if self.reading.gpu_adapters.len() > 1 {
+                        ui.label("Graphics card");
+                        let current = self.cfg.gpu_name.clone();
+                        if ui.radio(current.is_none(), "Auto (discrete first)").clicked() {
+                            self.cfg.gpu_name = None;
+                            *self.selected_gpu.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            config::save(&self.cfg);
+                        }
+                        for adapter in self.reading.gpu_adapters.clone() {
+                            let label = if adapter.integrated {
+                                format!("{} (integrated)", adapter.name)
+                            } else {
+                                adapter.name.clone()
+                            };
+                            if ui
+                                .radio(current.as_deref() == Some(adapter.name.as_str()), label)
+                                .clicked()
+                            {
+                                self.cfg.gpu_name = Some(adapter.name.clone());
+                                *self.selected_gpu.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(adapter.name.clone());
+                                config::save(&self.cfg);
+                            }
+                        }
+                        ui.separator();
+                    }
+                }
+                let mut on_top = self.cfg.always_on_top;
+                if ui.checkbox(&mut on_top, "Always on top").changed() {
+                    self.cfg.always_on_top = on_top;
+                    config::save(&self.cfg);
+                    let level = if on_top {
+                        WindowLevel::AlwaysOnTop
+                    } else {
+                        WindowLevel::Normal
+                    };
+                    ctx.send_viewport_cmd_to(
+                        ViewportId::ROOT,
+                        ViewportCommand::WindowLevel(level),
+                    );
+                    ctx.send_viewport_cmd_to(
+                        gpu_viewport_id(),
+                        ViewportCommand::WindowLevel(level),
+                    );
+                }
+                if ui.button("Reset positions (side by side)").clicked() {
+                    self.reset_positions(ctx);
+                    close = true;
+                }
+                ui.separator();
+                #[cfg(windows)]
+                if ui.button("Restart as administrator").clicked() {
+                    restart_elevated();
+                    ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
+                }
+                if ui.button("Open diagnostics log").clicked() {
+                    if let Some(path) = diag::log_path() {
+                        let _ = std::process::Command::new("notepad.exe").arg(path).spawn();
+                    }
+                    close = true;
+                }
+                if ui.button("Exit").clicked() {
+                    ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
+                }
+                if ui.button("Close menu").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if close {
+            self.menu = None;
+        }
+    }
+
+    /// Put both gauges back side by side at the top-right of the
+    /// primary monitor (the original layout).
+    fn reset_positions(&mut self, ctx: &egui::Context) {
+        let monitor = ctx
+            .input(|i| i.viewport().monitor_size)
+            .unwrap_or(Vec2::new(1920.0, 1080.0));
+        let cpu_dial = self.dial(GaugeKind::Cpu);
+        let gpu_dial = self.dial(GaugeKind::Gpu);
+        let gpu_pos = Pos2::new(monitor.x - gpu_dial - 16.0, 16.0);
+        let cpu_pos = Pos2::new(gpu_pos.x - cpu_dial - 8.0, 16.0);
+        self.cfg.cpu_x = Some(cpu_pos.x);
+        self.cfg.cpu_y = Some(cpu_pos.y);
+        self.cfg.gpu_x = Some(gpu_pos.x);
+        self.cfg.gpu_y = Some(gpu_pos.y);
+        self.gpu_placed = true;
+        config::save(&self.cfg);
+        ctx.send_viewport_cmd_to(
+            ViewportId::ROOT,
+            ViewportCommand::OuterPosition(cpu_pos),
+        );
+        ctx.send_viewport_cmd_to(
+            gpu_viewport_id(),
+            ViewportCommand::OuterPosition(gpu_pos),
+        );
     }
 }
 
@@ -43,177 +351,73 @@ impl eframe::App for App {
         while let Ok(r) = self.rx.try_recv() {
             self.reading = r;
         }
-        // Sensor thread polls every 3 s; wake up to repaint then.
-        ctx.request_repaint_after(std::time::Duration::from_secs(3));
 
-        // Keep the window sized to the current scale/gap settings.
-        let size = self.window_size();
-        if (size - self.sent_size).length() > 0.5 {
-            self.sent_size = size;
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
-        }
+        // Root viewport = CPU gauge.
+        self.draw_gauge(ctx, GaugeKind::Cpu);
 
-        let dial = gauge::GAUGE_SIZE * self.cfg.scale;
-        let gap = self.cfg.gap * self.cfg.scale;
-        let reading = self.reading.clone();
-        let gpu_first = self.cfg.gpu_first;
-
-        let response = egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
-            .show(ctx, |ui| {
-                let rect = ui.max_rect();
-                let first = Rect::from_min_size(rect.min, Vec2::splat(dial));
-                let second =
-                    Rect::from_min_size(rect.min + Vec2::new(dial + gap, 0.0), Vec2::splat(dial));
-                let painter = ui.painter();
-                let (cpu_rect, gpu_rect) = if gpu_first {
-                    (second, first)
-                } else {
-                    (first, second)
-                };
-                gauge::paint(
-                    painter,
-                    cpu_rect,
-                    &gauge::CPU,
-                    reading.cpu_temp,
-                    reading.cpu_load,
-                    reading.cpu_hint,
+        // First run (no saved GPU position): place the GPU gauge beside
+        // the CPU gauge once the root window's position is known. After
+        // that each window is fully independent.
+        if !self.gpu_placed {
+            if let (Some(gx), Some(gy)) = (self.cfg.gpu_x, self.cfg.gpu_y) {
+                let _ = (gx, gy);
+                self.gpu_placed = true;
+            } else if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
+                let pos = Pos2::new(outer.min.x + self.dial(GaugeKind::Cpu) + 8.0, outer.min.y);
+                self.cfg.gpu_x = Some(pos.x);
+                self.cfg.gpu_y = Some(pos.y);
+                config::save(&self.cfg);
+                ctx.send_viewport_cmd_to(
+                    gpu_viewport_id(),
+                    ViewportCommand::OuterPosition(pos),
                 );
-                gauge::paint(
-                    painter,
-                    gpu_rect,
-                    &gauge::GPU,
-                    reading.gpu_temp,
-                    reading.gpu_load,
-                    reading.gpu_hint,
-                );
-                ui.interact(rect, ui.id().with("drag"), egui::Sense::click_and_drag())
-            })
-            .inner;
-
-        // Drag anywhere on the gauges to move the window.
-        if response.drag_started() {
-            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-        }
-
-        // Mouse wheel over the gauges resizes them.
-        if response.hovered() {
-            let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
-            if scroll.abs() > 0.5 {
-                let factor = if scroll > 0.0 { 1.05 } else { 1.0 / 1.05 };
-                self.cfg.scale = (self.cfg.scale * factor).clamp(0.6, 2.5);
-                config::save(&self.cfg);
+                self.gpu_placed = true;
             }
         }
 
-        // Remember position whenever it settles somewhere new.
-        if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
-            if self.cfg.x != Some(outer.min.x) || self.cfg.y != Some(outer.min.y) {
-                self.cfg.x = Some(outer.min.x);
-                self.cfg.y = Some(outer.min.y);
-                config::save(&self.cfg);
-            }
-        }
-
-        response.context_menu(|ui| {
-            ui.set_min_width(220.0);
-            ui.label("Gauge size");
-            let mut scale = self.cfg.scale;
-            if ui
-                .add(egui::Slider::new(&mut scale, 0.6..=2.5).show_value(false))
-                .changed()
-            {
-                self.cfg.scale = scale;
-                config::save(&self.cfg);
-            }
-            ui.horizontal(|ui| {
-                for (label, value) in [("Small", 0.8), ("Normal", 1.0), ("Large", 1.3), ("XL", 1.6)]
-                {
-                    if ui.button(label).clicked() {
-                        self.cfg.scale = value;
-                        config::save(&self.cfg);
-                    }
-                }
+        // Child viewport = GPU gauge, its own window.
+        let gpu_dial = self.dial(GaugeKind::Gpu);
+        let mut gpu_builder = ViewportBuilder::default()
+            .with_title("Compact Hardware Gauges — GPU")
+            .with_icon(std::sync::Arc::new(egui::IconData {
+                rgba: include_bytes!(concat!(env!("OUT_DIR"), "/icon-64.rgba")).to_vec(),
+                width: 64,
+                height: 64,
+            }))
+            .with_inner_size([gpu_dial, gpu_dial])
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_resizable(false)
+            .with_taskbar(false)
+            .with_window_level(if self.cfg.always_on_top {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
             });
-            ui.separator();
-            ui.label("Gap between gauges");
-            let mut gap = self.cfg.gap;
-            if ui
-                .add(egui::Slider::new(&mut gap, 0.0..=80.0).show_value(false))
-                .changed()
-            {
-                self.cfg.gap = gap;
-                config::save(&self.cfg);
-            }
-            let mut gpu_first = self.cfg.gpu_first;
-            if ui
-                .checkbox(&mut gpu_first, "GPU first (swap order)")
-                .changed()
-            {
-                self.cfg.gpu_first = gpu_first;
-                config::save(&self.cfg);
-            }
-            ui.separator();
-            if let Some(name) = &self.reading.gpu_name {
-                ui.label(format!("GPU: {name}"));
-            }
-            if self.reading.gpu_adapters.len() > 1 {
-                ui.menu_button("Graphics card", |ui| {
-                    let current = self.cfg.gpu_name.clone();
-                    if ui
-                        .radio(current.is_none(), "Auto (discrete first)")
-                        .clicked()
-                    {
-                        self.cfg.gpu_name = None;
-                        *self.selected_gpu.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        config::save(&self.cfg);
-                        ui.close();
-                    }
-                    for adapter in self.reading.gpu_adapters.clone() {
-                        let label = if adapter.integrated {
-                            format!("{} (integrated)", adapter.name)
-                        } else {
-                            adapter.name.clone()
-                        };
-                        if ui
-                            .radio(current.as_deref() == Some(adapter.name.as_str()), label)
-                            .clicked()
-                        {
-                            self.cfg.gpu_name = Some(adapter.name.clone());
-                            *self.selected_gpu.lock().unwrap_or_else(|e| e.into_inner()) =
-                                Some(adapter.name.clone());
-                            config::save(&self.cfg);
-                            ui.close();
-                        }
-                    }
-                });
-            }
-            let mut on_top = self.cfg.always_on_top;
-            if ui.checkbox(&mut on_top, "Always on top").changed() {
-                self.cfg.always_on_top = on_top;
-                config::save(&self.cfg);
-                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if on_top {
-                    WindowLevel::AlwaysOnTop
-                } else {
-                    WindowLevel::Normal
-                }));
-            }
-            ui.separator();
-            #[cfg(windows)]
-            if ui.button("Restart as administrator").clicked() {
-                restart_elevated();
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            }
-            if ui.button("Open diagnostics log").clicked() {
-                if let Some(path) = diag::log_path() {
-                    let _ = std::process::Command::new("notepad.exe").arg(path).spawn();
-                }
-                ui.close();
-            }
-            if ui.button("Exit").clicked() {
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            }
+        if let (Some(x), Some(y)) = (self.cfg.gpu_x, self.cfg.gpu_y) {
+            gpu_builder = gpu_builder.with_position([x, y]);
+        }
+        ctx.show_viewport_immediate(gpu_viewport_id(), gpu_builder, |ctx, _class| {
+            self.draw_gauge(ctx, GaugeKind::Gpu);
         });
+
+        // Options menu window (fixed size), when open.
+        if let Some(menu) = &self.menu {
+            let (kind, pos) = (menu.kind, menu.pos);
+            let builder = ViewportBuilder::default()
+                .with_title("Gauge options")
+                .with_inner_size(MENU_SIZE)
+                .with_min_inner_size(MENU_SIZE)
+                .with_max_inner_size(MENU_SIZE)
+                .with_position(pos)
+                .with_decorations(false)
+                .with_resizable(false)
+                .with_taskbar(false)
+                .with_window_level(WindowLevel::AlwaysOnTop);
+            ctx.show_viewport_immediate(menu_viewport_id(), builder, |ctx, _class| {
+                self.draw_menu(ctx, kind);
+            });
+        }
     }
 }
 
@@ -250,16 +454,16 @@ fn main() -> eframe::Result {
     let (tx, rx) = channel();
     sensors::spawn(tx, selected_gpu.clone());
 
-    let dial = gauge::GAUGE_SIZE * cfg.scale;
-    let width = dial * 2.0 + cfg.gap * cfg.scale;
+    let cpu_dial = gauge::GAUGE_SIZE * cfg.cpu_scale;
+    let gpu_dial = gauge::GAUGE_SIZE * cfg.gpu_scale;
     let mut viewport = ViewportBuilder::default()
-        .with_title("Compact Hardware Gauges")
+        .with_title("Compact Hardware Gauges — CPU")
         .with_icon(std::sync::Arc::new(egui::IconData {
             rgba: include_bytes!(concat!(env!("OUT_DIR"), "/icon-64.rgba")).to_vec(),
             width: 64,
             height: 64,
         }))
-        .with_inner_size([width, dial])
+        .with_inner_size([cpu_dial, cpu_dial])
         .with_decorations(false)
         .with_transparent(true)
         .with_resizable(false)
@@ -269,7 +473,7 @@ fn main() -> eframe::Result {
         } else {
             WindowLevel::Normal
         });
-    if let (Some(x), Some(y)) = (cfg.x, cfg.y) {
+    if let (Some(x), Some(y)) = (cfg.cpu_x, cfg.cpu_y) {
         viewport = viewport.with_position([x, y]);
     }
 
@@ -285,7 +489,10 @@ fn main() -> eframe::Result {
                 reading: Reading::default(),
                 cfg,
                 selected_gpu,
-                sent_size: Vec2::new(width, dial),
+                sent_cpu_size: Vec2::splat(cpu_dial),
+                sent_gpu_size: Vec2::splat(gpu_dial),
+                menu: None,
+                gpu_placed: false,
             }))
         }),
     )

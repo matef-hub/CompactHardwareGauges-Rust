@@ -1,6 +1,6 @@
 [package]
 name = "compact-hardware-gauges"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "Standalone Rust CPU/GPU temperature + load desktop gauges (successor to the Rainmeter skins)"
 license = "MIT"
@@ -34,6 +34,10 @@ windows = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
     # DXGI adapter enumeration (any vendor, integrated included).
     "Win32_Graphics_Dxgi",
+    # D3DKMT adapter perfdata temperature fallback (gdi32, WDDM 2.4+):
+    # works when the vendor library is absent, e.g. Intel iGPU drivers
+    # without IGCL's ControlLib.dll.
+    "Wdk_Graphics_Direct3D",
 ] }
 
 [profile.release]

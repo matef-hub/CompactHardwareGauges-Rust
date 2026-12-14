@@ -8,6 +8,12 @@
 //! - NVIDIA: NVML (`nvml.dll`, System32 or the older NVSMI folder)
 //! - AMD discrete + APU integrated: ADL (`atiadlxx.dll`, Overdrive6/N/5)
 //! - Intel integrated + Arc: IGCL (`ControlLib.dll`, temperature sensors)
+//! When the vendor library is missing or its read fails, temperature
+//! falls back to the vendor-neutral WDDM perfdata query
+//! (`D3DKMTQueryAdapterInfo` / `KMTQAITYPE_ADAPTERPERFDATA` in gdi32,
+//! WDDM 2.4+) opened by the adapter's DXGI LUID. This is what makes an
+//! Intel iGPU whose driver ships no `ControlLib.dll` (Mohamed's
+//! UHD 630) report a temperature at all.
 //! Load: PDH `\GPU Engine(*engtype_3D)\Utilization Percentage`, filtered
 //! to the selected adapter's LUID — vendor-neutral, pure Win32. Vendor
 //! utilization/activity is the fallback. Unavailable readings are `N/A`
@@ -71,6 +77,9 @@ pub struct Gpu {
     igcl_hint: Option<&'static str>,
     next_retry: std::time::Instant,
     last_logged_selection: Option<String>,
+    /// Last D3DKMT outcome logged, so the 3-second poll does not spam
+    /// diagnostics.log with the same line forever.
+    last_d3dkmt_log: Option<String>,
     #[cfg(windows)]
     pdh: Option<PdhGpuLoad>,
 }
@@ -103,6 +112,7 @@ impl Gpu {
             igcl_hint: None,
             next_retry: std::time::Instant::now(),
             last_logged_selection: None,
+            last_d3dkmt_log: None,
             #[cfg(windows)]
             pdh: PdhGpuLoad::new(),
         }
@@ -178,8 +188,28 @@ impl Gpu {
         }
     }
 
-    /// Temperature from one adapter via its (effective) vendor library.
+    /// Temperature from one adapter: vendor library first, then the
+    /// vendor-neutral D3DKMT perfdata query for that same adapter
+    /// (matched by DXGI LUID) before giving up. The hint returned on
+    /// total failure still names the vendor library, which is the more
+    /// actionable message; D3DKMT status codes go to the diagnostics
+    /// log.
     fn temperature_for_adapter(
+        &mut self,
+        adapter: &AdapterInfo,
+    ) -> (Option<f32>, Option<&'static str>) {
+        let (temp, hint) = self.vendor_temperature_for_adapter(adapter);
+        if temp.is_some() {
+            return (temp, None);
+        }
+        if let Some(t) = self.d3dkmt_temperature(adapter) {
+            return (Some(t), None);
+        }
+        (None, hint)
+    }
+
+    /// Temperature from one adapter via its (effective) vendor library.
+    fn vendor_temperature_for_adapter(
         &mut self,
         adapter: &AdapterInfo,
     ) -> (Option<f32>, Option<&'static str>) {
@@ -207,6 +237,109 @@ impl Gpu {
             },
             _ => (None, Some("unsupported GPU vendor")),
         }
+    }
+
+    /// Vendor-neutral temperature via WDDM adapter perfdata.
+    ///
+    /// Opens the adapter by its DXGI LUID (`D3DKMTOpenAdapterFromLuid`)
+    /// and queries `KMTQAITYPE_ADAPTERPERFDATA` (= 62 in d3dkmthk.h;
+    /// verified against the windows crate's WDK bindings) into
+    /// `D3DKMT_ADAPTER_PERFDATA`. Its `Temperature` field is in
+    /// deci-Celsius (1 = 0.1 °C), the same unit Microsoft documents
+    /// for `TemperatureMax`/`TemperatureWarning` in the companion
+    /// `D3DKMT_ADAPTER_PERFDATACAPS` structure. Requires a WDDM 2.4+
+    /// driver (Windows 10 1803+); older drivers return an error status
+    /// and the gauge stays N/A. The raw value and every NTSTATUS are
+    /// logged (on change only) so a still-N/A machine can be diagnosed
+    /// from diagnostics.log alone.
+    #[cfg(windows)]
+    fn d3dkmt_temperature(&mut self, adapter: &AdapterInfo) -> Option<f32> {
+        use windows::Win32::Foundation::LUID;
+        use windows::Wdk::Graphics::Direct3D::{
+            D3DKMTCloseAdapter, D3DKMTOpenAdapterFromLuid, D3DKMTQueryAdapterInfo,
+            D3DKMT_ADAPTER_PERFDATA, D3DKMT_CLOSEADAPTER, D3DKMT_OPENADAPTERFROMLUID,
+            D3DKMT_QUERYADAPTERINFO, KMTQAITYPE_ADAPTERPERFDATA,
+        };
+
+        let log_once = |this: &mut Self, line: String| {
+            if this.last_d3dkmt_log.as_deref() != Some(line.as_str()) {
+                crate::diag::log(&line);
+                this.last_d3dkmt_log = Some(line);
+            }
+        };
+
+        // SAFETY: plain D3DKMT calls with stack-allocated, correctly
+        // sized structs; the adapter handle is closed on every path.
+        unsafe {
+            let mut open = D3DKMT_OPENADAPTERFROMLUID {
+                AdapterLuid: LUID {
+                    LowPart: adapter.luid.0,
+                    HighPart: adapter.luid.1,
+                },
+                hAdapter: 0,
+            };
+            let status = D3DKMTOpenAdapterFromLuid(&mut open);
+            if status.0 < 0 || open.hAdapter == 0 {
+                log_once(
+                    self,
+                    format!(
+                        "gpu: D3DKMT open by LUID failed for '{}' status={:#010x}",
+                        adapter.name, status.0 as u32
+                    ),
+                );
+                return None;
+            }
+            let mut perf = D3DKMT_ADAPTER_PERFDATA {
+                PhysicalAdapterIndex: 0,
+                ..Default::default()
+            };
+            let mut query = D3DKMT_QUERYADAPTERINFO {
+                hAdapter: open.hAdapter,
+                Type: KMTQAITYPE_ADAPTERPERFDATA,
+                pPrivateDriverData: &mut perf as *mut _ as *mut core::ffi::c_void,
+                PrivateDriverDataSize: core::mem::size_of::<D3DKMT_ADAPTER_PERFDATA>() as u32,
+            };
+            let status = D3DKMTQueryAdapterInfo(&mut query);
+            let close = D3DKMT_CLOSEADAPTER {
+                hAdapter: open.hAdapter,
+            };
+            let _ = D3DKMTCloseAdapter(&close);
+            if status.0 < 0 {
+                log_once(
+                    self,
+                    format!(
+                        "gpu: D3DKMT ADAPTERPERFDATA query failed for '{}' status={:#010x}",
+                        adapter.name, status.0 as u32
+                    ),
+                );
+                return None;
+            }
+            let raw = perf.Temperature;
+            let celsius = raw as f32 / 10.0;
+            if !(celsius > 0.0 && celsius <= 125.0) {
+                log_once(
+                    self,
+                    format!(
+                        "gpu: D3DKMT temperature for '{}' raw={raw} deci-C out of range, ignoring",
+                        adapter.name
+                    ),
+                );
+                return None;
+            }
+            log_once(
+                self,
+                format!(
+                    "gpu: D3DKMT temperature for '{}' raw={raw} deci-C = {celsius:.1}C",
+                    adapter.name
+                ),
+            );
+            Some(celsius)
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn d3dkmt_temperature(&mut self, _adapter: &AdapterInfo) -> Option<f32> {
+        None
     }
 
     pub fn temperature(&mut self) -> (Option<f32>, Option<&'static str>) {

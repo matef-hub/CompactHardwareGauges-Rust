@@ -19,7 +19,7 @@
 ; until the driver is installed separately.
 
 #define AppName "Compact Hardware Gauges"
-#define AppVersion "0.1.2"
+#define AppVersion "0.1.3"
 #define AppExe "CompactHardwareGauges.exe"
 #define AutostartTaskName "CompactHardwareGauges"
 
