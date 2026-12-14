@@ -38,6 +38,9 @@ windows = { version = "0.61", features = [
     # works when the vendor library is absent, e.g. Intel iGPU drivers
     # without IGCL's ControlLib.dll.
     "Wdk_Graphics_Direct3D",
+    # MonitorFromPoint: a saved gauge position that is on no attached
+    # monitor is moved back to the default layout at startup.
+    "Win32_Graphics_Gdi",
 ] }
 
 [profile.release]
