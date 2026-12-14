@@ -255,7 +255,7 @@ fn main() -> eframe::Result {
     let mut viewport = ViewportBuilder::default()
         .with_title("Compact Hardware Gauges")
         .with_icon(std::sync::Arc::new(egui::IconData {
-            rgba: include_bytes!("../assets/icon-64.rgba").to_vec(),
+            rgba: include_bytes!(concat!(env!("OUT_DIR"), "/icon-64.rgba")).to_vec(),
             width: 64,
             height: 64,
         }))

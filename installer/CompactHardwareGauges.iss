@@ -44,8 +44,7 @@ PrivilegesRequiredOverridesAllowed=commandline dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
-SetupIconFile=..\assets\icon.ico
-UninstallDisplayIcon={app}\icon.ico
+UninstallDisplayIcon={app}\{#AppExe}
 ; Upgrades while the gauges are running: close the old copy first.
 CloseApplications=yes
 RestartApplications=no
@@ -57,7 +56,6 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 
 [Files]
 Source: "..\target\release\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\assets\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}\licenses"; DestName: "LICENSE-CompactHardwareGauges.txt"; Flags: ignoreversion
 Source: "..\THIRD-PARTY-NOTICES.md"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "..\licenses\GPL-2.0-PawnIO.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
@@ -69,8 +67,8 @@ Source: "..\vendor\pawnio\COPYING"; DestDir: "{app}\licenses"; DestName: "COPYIN
 Source: "..\vendor\pawnio\PawnIO_setup.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall; Tasks: cpudriver
 
 [Icons]
-Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\icon.ico"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\icon.ico"; Tasks: desktopicon
+Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\{#AppExe}"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\{#AppExe}"; Tasks: desktopicon
 
 [Run]
 ; Install the PawnIO kernel driver silently (CPU temperature). Failure is
