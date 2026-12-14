@@ -112,6 +112,12 @@ mod win {
     /// AMD SMN `THM_TCON_CUR_TMP` (Tctl), family 17h and later.
     const SMN_TCTL: u64 = 0x0005_9800;
 
+    /// Tctl sanity ceiling. The SMN field spans 0–255.9 °C and AMD exposes
+    /// no TjMax register through SMN, so anything above this is a misread
+    /// rather than a real temperature. Intel does not use this: its bound
+    /// is the CPU's own TjMax (see `therm_status_celsius`).
+    const TCTL_MAX: f32 = 120.0;
+
     const RETRY_MIN: Duration = Duration::from_secs(5);
     const RETRY_MAX: Duration = Duration::from_secs(300);
 
@@ -142,6 +148,56 @@ mod win {
                 Vendor::Intel => Some("IntelMSR.bin"),
                 Vendor::Amd => Some("AMDFamily17.bin"),
                 Vendor::Unknown => None,
+            }
+        }
+    }
+
+    /// Temperature from an IA32_THERM_STATUS-style MSR: bit 31 says the
+    /// reading is valid, bits 22:16 count degrees below TjMax. A value is
+    /// only accepted inside the sensor's own range (above 0 °C, at or below
+    /// TjMax) instead of a fixed 120 °C ceiling that says nothing about the
+    /// part being read.
+    fn therm_status_celsius(raw: u64, tjmax: f32) -> Option<f32> {
+        if raw & (1 << 31) == 0 {
+            return None;
+        }
+        let temp = tjmax - ((raw >> 16) & 0x7F) as f32;
+        (temp > 0.0 && temp <= tjmax).then_some(temp)
+    }
+
+    /// Logical processors to scan, capped at one affinity group (64).
+    fn core_count() -> usize {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(64)
+    }
+
+    /// Pins the calling thread to one core for the life of the guard and
+    /// restores the previous affinity mask on drop: a per-core MSR can only
+    /// be read from the core it belongs to.
+    struct ThreadPin {
+        previous: usize,
+    }
+
+    impl ThreadPin {
+        fn to_core(core: usize) -> Option<Self> {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
+            // SAFETY: the pseudo-handle for the calling thread and a mask
+            // with a single bit set; the previous mask is restored in drop.
+            unsafe {
+                let previous = SetThreadAffinityMask(GetCurrentThread(), 1usize << core);
+                (previous != 0).then_some(Self { previous })
+            }
+        }
+    }
+
+    impl Drop for ThreadPin {
+        fn drop(&mut self) {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
+            // SAFETY: restoring the mask this thread had before pinning.
+            unsafe {
+                SetThreadAffinityMask(GetCurrentThread(), self.previous);
             }
         }
     }
@@ -353,21 +409,30 @@ mod win {
                     t
                 }
             };
-            // Package temperature first (hottest point of the package,
-            // matching the original skin); per-core status of whichever
-            // core this thread runs on as fallback.
-            for msr in [MSR_PACKAGE_THERM_STATUS, MSR_THERM_STATUS] {
-                let raw = self.execute("ioctl_read_msr", &[msr])?;
-                if raw & (1 << 31) == 0 {
-                    continue; // reading not valid
-                }
-                let readout = ((raw >> 16) & 0x7F) as f32;
-                let temp = tjmax - readout;
-                if temp > 0.0 && temp <= 120.0 {
-                    return Ok(Some(temp));
+            // The hottest reading wins. The package MSR (0x1B1) reports
+            // the package-wide value; every core's own IA32_THERM_STATUS
+            // (0x19C) has to be read with the polling thread pinned to
+            // that core. The old code fell back to whichever core the
+            // thread happened to run on, which is not the hottest one.
+            let mut hottest: Option<f32> = None;
+            if let Ok(raw) = self.execute("ioctl_read_msr", &[MSR_PACKAGE_THERM_STATUS]) {
+                hottest = therm_status_celsius(raw, tjmax);
+            }
+            for core in 0..core_count() {
+                let Some(_pin) = ThreadPin::to_core(core) else {
+                    continue;
+                };
+                let Ok(raw) = self.execute("ioctl_read_msr", &[MSR_THERM_STATUS]) else {
+                    continue;
+                };
+                if let Some(t) = therm_status_celsius(raw, tjmax) {
+                    hottest = Some(match hottest {
+                        Some(h) if h >= t => h,
+                        _ => t,
+                    });
                 }
             }
-            Ok(None)
+            Ok(hottest)
         }
 
         fn amd_temperature(&mut self) -> Result<Option<f32>, ()> {
@@ -385,7 +450,7 @@ mod win {
             // add a +10/+20 °C reporting offset on top of the die
             // temperature; we deliberately report Tctl as-is rather than
             // guessing a per-model table we cannot verify here.
-            if temp > 0.0 && temp <= 120.0 {
+            if temp > 0.0 && temp <= TCTL_MAX {
                 Ok(Some(temp))
             } else {
                 Ok(None)

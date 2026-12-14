@@ -63,6 +63,9 @@ struct App {
     /// True once the GPU window has been placed (saved position, or
     /// beside the CPU gauge on first run).
     gpu_placed: bool,
+    /// True once saved window positions have been checked against the
+    /// monitors that actually exist in this session.
+    positions_checked: bool,
 }
 
 fn gpu_viewport_id() -> ViewportId {
@@ -315,6 +318,41 @@ impl App {
         }
     }
 
+    /// A saved position can point at a monitor that is not attached any
+    /// more (undocked laptop, unplugged second screen, resolution change).
+    /// A gauge created there would never be visible again, so any gauge
+    /// whose saved position lands on no monitor is moved back to the
+    /// default layout once per session.
+    fn ensure_gauges_on_a_monitor(&mut self, ctx: &egui::Context) {
+        let ppp = ctx
+            .input(|i| i.viewport().native_pixels_per_point)
+            .unwrap_or(1.0);
+        // Saved positions are egui points; the monitor API takes physical
+        // pixels, so the dial's centre is converted before asking.
+        let on_screen = |pos: Option<(f32, f32)>, dial: f32| match pos {
+            Some((x, y)) => point_on_a_monitor(
+                ((x + dial / 2.0) * ppp).round() as i32,
+                ((y + dial / 2.0) * ppp).round() as i32,
+            ),
+            None => true, // no saved position: nothing to restore
+        };
+        let cpu_ok = on_screen(
+            self.cfg.cpu_x.zip(self.cfg.cpu_y),
+            self.dial(GaugeKind::Cpu),
+        );
+        let gpu_ok = on_screen(
+            self.cfg.gpu_x.zip(self.cfg.gpu_y),
+            self.dial(GaugeKind::Gpu),
+        );
+        if cpu_ok && gpu_ok {
+            return;
+        }
+        diag::log(&format!(
+            "window: saved position is on no attached monitor (cpu_ok={cpu_ok} gpu_ok={gpu_ok}); restoring the default layout"
+        ));
+        self.reset_positions(ctx);
+    }
+
     /// Put both gauges back side by side at the top-right of the
     /// primary monitor (the original layout).
     fn reset_positions(&mut self, ctx: &egui::Context) {
@@ -350,6 +388,11 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(r) = self.rx.try_recv() {
             self.reading = r;
+        }
+
+        if !self.positions_checked {
+            self.positions_checked = true;
+            self.ensure_gauges_on_a_monitor(ctx);
         }
 
         // Root viewport = CPU gauge.
@@ -419,6 +462,20 @@ impl eframe::App for App {
             });
         }
     }
+}
+
+/// Whether a point in physical pixels falls on an attached monitor.
+#[cfg(windows)]
+fn point_on_a_monitor(x: i32, y: i32) -> bool {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
+    // SAFETY: plain query with a stack value; no handle is retained.
+    unsafe { !MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL).is_invalid() }
+}
+
+#[cfg(not(windows))]
+fn point_on_a_monitor(_x: i32, _y: i32) -> bool {
+    true
 }
 
 /// Relaunch this exe elevated (UAC prompt). CPU temperature needs admin
@@ -493,6 +550,7 @@ fn main() -> eframe::Result {
                 sent_gpu_size: Vec2::splat(gpu_dial),
                 menu: None,
                 gpu_placed: false,
+                positions_checked: false,
             }))
         }),
     )
