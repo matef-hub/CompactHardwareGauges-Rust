@@ -1312,4 +1312,4 @@ impl Drop for Igcl {
             unsafe { close(self.api) };
         }
     }
-            }
+}
